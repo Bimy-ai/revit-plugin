@@ -209,6 +209,41 @@ internal static class RevitIfcImporter
 
         Log.Info($"Opening IFC document: {ifcPath}");
         Document? ifcDoc = null;
+        // OpenIFCDocument commits its own internal transaction, so the
+        // per-transaction SuppressWarningsPreprocessor the native path uses
+        // can't reach it — the application-wide FailuresProcessing event is
+        // the one hook that can. Without it, a converted scan's harmless
+        // warning pile (overlapping walls, duplicate room numbers, …) ends in
+        // a modal summary dialog whose Cancel button aborts the WHOLE import
+        // after minutes of work — which is exactly how users answer a wall of
+        // warnings they can't assess.
+        var app = uiApp.Application;
+        EventHandler<Autodesk.Revit.DB.Events.FailuresProcessingEventArgs> swallow = (_, e) =>
+        {
+            var fa = e.GetFailuresAccessor();
+            var fixedAny = false;
+            foreach (var msg in fa.GetFailureMessages())
+            {
+                if (msg.GetSeverity() == FailureSeverity.Warning)
+                {
+                    fa.DeleteWarning(msg);
+                    continue;
+                }
+                // A real error ("Can't make Wall"): losing that one element
+                // beats aborting the import of the other three thousand.
+                Log.Warn($"[ifc import] {msg.GetDescriptionText()?.Trim()} — resolving to keep the import alive.");
+                if (msg.HasResolutions()) { fa.ResolveFailure(msg); fixedAny = true; }
+                else
+                {
+                    var ids = msg.GetFailingElementIds();
+                    if (ids.Count > 0) { fa.DeleteElements(ids.ToList()); fixedAny = true; }
+                }
+            }
+            e.SetProcessingResult(fixedAny
+                ? FailureProcessingResult.ProceedWithCommit
+                : FailureProcessingResult.Continue);
+        };
+        app.FailuresProcessing += swallow;
         try
         {
             ifcDoc = uiApp.Application.OpenIFCDocument(ifcPath, options)
@@ -227,6 +262,9 @@ internal static class RevitIfcImporter
         }
         finally
         {
+            // The handler is import-scoped: leaving it registered would
+            // silently eat warnings from the user's own later edits.
+            app.FailuresProcessing -= swallow;
             // Close the importer's copy whether or not SaveAs threw, so a failed
             // save doesn't leave an orphan document open in the session.
             try { ifcDoc?.Close(false); } catch { /* already closing */ }
