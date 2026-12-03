@@ -98,7 +98,6 @@ internal static class PullUx
             MainInstruction = $"“{projectName}” hasn't changed since you last pulled it",
             MainContent = "The model hasn't changed in BIMy since this machine downloaded it.",
             CommonButtons = TaskDialogCommonButtons.Cancel,
-            DefaultButton = TaskDialogResult.CommandLink1,
         };
         dialog.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
             mode == PullMode.LinkIntoCurrent ? "Link the copy I already have" : "Open the copy I already have",
@@ -106,6 +105,9 @@ internal static class PullUx
         dialog.AddCommandLink(TaskDialogCommandLinkId.CommandLink2,
             "Import it again anyway",
             "Downloads and rebuilds the model from scratch. Use this if your local copy was damaged or edited.");
+        // Only after the link exists: Revit 2027 throws "Corresponding button
+        // not found" when the default names a button the dialog doesn't have yet.
+        dialog.DefaultButton = TaskDialogResult.CommandLink1;
 
         return dialog.Show() switch
         {

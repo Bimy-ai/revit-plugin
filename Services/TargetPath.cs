@@ -57,7 +57,6 @@ internal static class TargetPath
             MainInstruction = $"You already have a Revit file for “{projectName}”",
             MainContent = preferred,
             CommonButtons = TaskDialogCommonButtons.Cancel,
-            DefaultButton = TaskDialogResult.CommandLink1,
         };
         dialog.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
             "Replace it with the new pull",
@@ -67,6 +66,8 @@ internal static class TargetPath
             NextFreePath(preferred));
         dialog.AddCommandLink(TaskDialogCommandLinkId.CommandLink3,
             "Choose where to save…");
+        // After the links exist — see PullUx.AskUpToDate.
+        dialog.DefaultButton = TaskDialogResult.CommandLink1;
 
         return dialog.Show() switch
         {

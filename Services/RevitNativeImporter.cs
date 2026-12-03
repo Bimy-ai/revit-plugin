@@ -225,11 +225,12 @@ internal static class RevitNativeImporter
             MainInstruction = "Native import failed",
             MainContent = error,
             CommonButtons = TaskDialogCommonButtons.Cancel,
-            DefaultButton = TaskDialogResult.CommandLink1,
         };
         dialog.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
             "Import via IFC instead",
             "Slower and less native, but robust — the pipeline this add-in used before.");
+        // After the link exists — see PullUx.AskUpToDate.
+        dialog.DefaultButton = TaskDialogResult.CommandLink1;
         return dialog.Show() == TaskDialogResult.CommandLink1;
     }
 }

@@ -17,7 +17,7 @@
     <!-- Stamped into the assembly so Status & log reports the REAL build.
          Keep in step with installer\BIMy.iss's fallback AppVersion; the
          release tag still rules the Setup.exe's own version. -->
-    <Version>1.5.4</Version>
+    <Version>1.5.5</Version>
   </PropertyGroup>
 
   <!-- Developer-only unattended conversion test (Services\SelfTest.cs). Off —
