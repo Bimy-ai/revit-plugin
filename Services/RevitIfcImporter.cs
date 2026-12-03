@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.IFC;
 using Autodesk.Revit.UI;
 using BimyRevit.Models;
+using BimyRevit.Services.Import;
 using BimyRevit.UI;
 
 namespace BimyRevit.Services;
@@ -165,10 +167,10 @@ internal static class RevitIfcImporter
         }
 
         // ── 4. Convert with Revit's native IFC importer ──────────────────────
-        Dictionary<string, int>? counts;
+        Conversion converted;
         try
         {
-            counts = ConvertToRevit(uiApp, ifcPath, target);
+            converted = ConvertToRevit(uiApp.Application, ifcPath, target);
         }
         catch (Exception ex)
         {
@@ -186,15 +188,98 @@ internal static class RevitIfcImporter
             RvtPath = target,
         });
 
-        return PullUx.Deliver(uiApp, target, projectName, pick.Mode, counts, republished: true, ref message);
+        return PullUx.Deliver(uiApp, target, projectName, pick.Mode, converted.Counts, republished: true, ref message,
+            detail: converted.Detail);
     }
+
+    /// <summary>What a conversion produced: element counts, and what Revit had to be talked out of.</summary>
+    internal sealed record Conversion(Dictionary<string, int> Counts, string? Detail);
 
     /// <summary>
     /// Runs the IFC through Revit's importer and saves the result as a native
     /// .rvt at <paramref name="rvtPath"/>. Returns per-category element counts,
-    /// read from the converted document before it is closed.
+    /// read from the converted document before it is closed, and a note on any
+    /// failures Revit raised along the way.
+    ///
+    /// This never waits on the user. Revit's failure dialog is answered by
+    /// <see cref="UnattendedFailureHandler"/>; if an error cannot be resolved
+    /// the attempt is rolled back immediately and the import is retried without
+    /// wall auto-join — the option behind nearly every hard error a converted
+    /// scan produces ("Can't keep elements joined", "Insert conflicts with
+    /// joined Wall").
     /// </summary>
-    private static Dictionary<string, int> ConvertToRevit(UIApplication uiApp, string ifcPath, string rvtPath)
+    internal static Conversion ConvertToRevit(
+        Autodesk.Revit.ApplicationServices.Application app, string ifcPath, string rvtPath)
+    {
+        Document? ifcDoc = null;
+        try
+        {
+            ifcDoc = OpenUnattended(app, ifcPath, out var detail);
+            var counts = CountElements(ifcDoc);
+
+            // OpenIFCDocument yields a DB document that is NOT the active one;
+            // saving it and re-opening the .rvt through the UI is the reliable
+            // way to surface it, and leaves the user a real project file rather
+            // than an unsaved in-memory conversion.
+            var clock = Stopwatch.StartNew();
+            Directory.CreateDirectory(Path.GetDirectoryName(rvtPath)!);
+            ifcDoc.SaveAs(rvtPath, new SaveAsOptions { OverwriteExistingFile = true });
+            Log.Info($"Saved converted model to {rvtPath} in {clock.Elapsed.TotalSeconds:0}s.");
+            return new Conversion(counts, detail);
+        }
+        finally
+        {
+            // Close the importer's copy whether or not SaveAs threw, so a failed
+            // save doesn't leave an orphan document open in the session.
+            try { ifcDoc?.Close(false); } catch { /* already closing */ }
+        }
+    }
+
+    /// <summary>
+    /// Opens the IFC as a Revit document, with auto-join first (cleaner wall
+    /// corners) and without it if that attempt hits an error Revit can't fix.
+    /// </summary>
+    private static Document OpenUnattended(
+        Autodesk.Revit.ApplicationServices.Application app, string ifcPath, out string? detail)
+    {
+        var first = new UnattendedFailureHandler();
+        try
+        {
+            var doc = OpenOnce(app, ifcPath, autoJoin: true, first);
+            detail = first.UserSummary();
+            return doc;
+        }
+        catch (Exception ex) when (first.ErrorsSeen > 0 || first.RollbackReason is not null)
+        {
+            // Only retry when Revit's own failures sank the attempt. A file
+            // that can't be read at all would fail identically a second time,
+            // and the user would wait twice as long to be told so.
+            Log.Warn($"IFC import with auto-join failed ({ex.Message}"
+                     + (first.RollbackReason is null ? "" : $"; unresolved: {first.RollbackReason}")
+                     + ") — retrying without auto-join.");
+        }
+
+        var second = new UnattendedFailureHandler();
+        try
+        {
+            var doc = OpenOnce(app, ifcPath, autoJoin: false, second);
+            var summary = second.UserSummary();
+            detail = "Walls were imported without automatic joins, because joining them made Revit reject the model."
+                     + (summary is null ? "" : "\n\n" + summary);
+            return doc;
+        }
+        catch (Exception ex) when (second.RollbackReason is not null)
+        {
+            throw new InvalidOperationException(
+                $"Revit reported an error it could not recover from: {second.RollbackReason}", ex);
+        }
+    }
+
+    private static Document OpenOnce(
+        Autodesk.Revit.ApplicationServices.Application app,
+        string ifcPath,
+        bool autoJoin,
+        UnattendedFailureHandler failures)
     {
         // Parametric intent creates real Revit categories (Walls, Doors, Floors,
         // …) rather than a reference mesh, so the pulled model behaves like one
@@ -203,71 +288,29 @@ internal static class RevitIfcImporter
         {
             Action = IFCImportAction.Open,
             Intent = IFCImportIntent.Parametric,
-            AutoJoin = true,
+            AutoJoin = autoJoin,
             AutocorrectOffAxisLines = true,
         };
 
-        Log.Info($"Opening IFC document: {ifcPath}");
-        Document? ifcDoc = null;
-        // OpenIFCDocument commits its own internal transaction, so the
-        // per-transaction SuppressWarningsPreprocessor the native path uses
-        // can't reach it — the application-wide FailuresProcessing event is
-        // the one hook that can. Without it, a converted scan's harmless
-        // warning pile (overlapping walls, duplicate room numbers, …) ends in
-        // a modal summary dialog whose Cancel button aborts the WHOLE import
-        // after minutes of work — which is exactly how users answer a wall of
-        // warnings they can't assess.
-        var app = uiApp.Application;
-        EventHandler<Autodesk.Revit.DB.Events.FailuresProcessingEventArgs> swallow = (_, e) =>
-        {
-            var fa = e.GetFailuresAccessor();
-            var fixedAny = false;
-            foreach (var msg in fa.GetFailureMessages())
-            {
-                if (msg.GetSeverity() == FailureSeverity.Warning)
-                {
-                    fa.DeleteWarning(msg);
-                    continue;
-                }
-                // A real error ("Can't make Wall"): losing that one element
-                // beats aborting the import of the other three thousand.
-                Log.Warn($"[ifc import] {msg.GetDescriptionText()?.Trim()} — resolving to keep the import alive.");
-                if (msg.HasResolutions()) { fa.ResolveFailure(msg); fixedAny = true; }
-                else
-                {
-                    var ids = msg.GetFailingElementIds();
-                    if (ids.Count > 0) { fa.DeleteElements(ids.ToList()); fixedAny = true; }
-                }
-            }
-            e.SetProcessingResult(fixedAny
-                ? FailureProcessingResult.ProceedWithCommit
-                : FailureProcessingResult.Continue);
-        };
-        app.FailuresProcessing += swallow;
+        Log.Info($"Opening IFC document (auto-join {(autoJoin ? "on" : "off")}): {ifcPath}");
+        var clock = Stopwatch.StartNew();
+        app.FailuresProcessing += failures.OnFailuresProcessing;
         try
         {
-            ifcDoc = uiApp.Application.OpenIFCDocument(ifcPath, options)
+            var doc = app.OpenIFCDocument(ifcPath, options)
                 ?? throw new InvalidOperationException("Revit's IFC importer returned no document.");
-
-            var counts = CountElements(ifcDoc);
-
-            // OpenIFCDocument yields a DB document that is NOT the active one;
-            // saving it and re-opening the .rvt through the UI is the reliable
-            // way to surface it, and leaves the user a real project file rather
-            // than an unsaved in-memory conversion.
-            Directory.CreateDirectory(Path.GetDirectoryName(rvtPath)!);
-            ifcDoc.SaveAs(rvtPath, new SaveAsOptions { OverwriteExistingFile = true });
-            Log.Info($"Saved converted model to {rvtPath}.");
-            return counts;
+            Log.Info($"Revit converted the IFC in {clock.Elapsed.TotalSeconds:0}s. {failures.LogSummary()}");
+            return doc;
+        }
+        catch
+        {
+            Log.Warn($"Revit gave up on the IFC after {clock.Elapsed.TotalSeconds:0}s. {failures.LogSummary()}");
+            throw;
         }
         finally
         {
-            // The handler is import-scoped: leaving it registered would
-            // silently eat warnings from the user's own later edits.
-            app.FailuresProcessing -= swallow;
-            // Close the importer's copy whether or not SaveAs threw, so a failed
-            // save doesn't leave an orphan document open in the session.
-            try { ifcDoc?.Close(false); } catch { /* already closing */ }
+            // Import-scoped by necessity — see UnattendedFailureHandler.
+            app.FailuresProcessing -= failures.OnFailuresProcessing;
         }
     }
 

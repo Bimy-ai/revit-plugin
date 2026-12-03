@@ -12,6 +12,9 @@ public sealed class BimyApplication : IExternalApplication
         {
             BimyRibbon.Build(application);
             Log.Info("BIMy ribbon panel created.");
+#if BIMY_SELFTEST
+            SelfTest.Arm(application);
+#endif
         }
         catch (Exception ex)
         {

@@ -355,6 +355,27 @@ it was running. It never uploads anything.
 Other flags: `-RevitVersion 2025`, `-AllUsers`, `-NoRestart`,
 `-Configuration Debug` (with `-Fast`).
 
+### Testing the IFC fallback unattended
+
+The IFC fallback never waits on Revit's "errors must be addressed" dialog:
+`Services/Import/UnattendedFailureHandler` dismisses warnings, applies Revit's
+own fix to each error (unjoin before delete), and rolls back at once if an error
+has no way out, after which the import is retried without wall auto-join.
+
+To exercise that against a real file without clicking through the picker, build
+with `-p:SelfTest=true` (compiled out of every normal build), copy the DLL into
+the Addins folder, and start Revit with two variables set:
+
+```powershell
+dotnet build -c Release -p:SelfTest=true
+$env:BIMY_SELFTEST_IFC = 'C:\path\model.ifc'
+$env:BIMY_SELFTEST_RVT = 'C:\path\out.rvt'
+& 'C:\Program Files\Autodesk\Revit 2027\Revit.exe'
+```
+
+Revit converts the file, writes `out.rvt.selftest.txt` (first line `PASS` or
+`FAIL`, then counts and every failure it handled) and exits.
+
 ### Packaging a Setup.exe locally
 
 ```powershell
