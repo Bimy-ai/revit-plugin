@@ -121,17 +121,28 @@ internal static class JsonFetcher
         // can never leave a truncated file that the next run happily opens.
         var partPath = destPath + ".part";
         long total = 0;
-        await using (var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-        await using (var file = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        try
         {
-            var buffer = new byte[81920];
-            int read;
-            while ((read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            await using (var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+            await using (var file = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                await file.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                total += read;
-                bytesRead?.Report(total);
+                var buffer = new byte[81920];
+                int read;
+                while ((read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                {
+                    await file.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    total += read;
+                    bytesRead?.Report(total);
+                }
             }
+        }
+        catch
+        {
+            // A connection that dropped halfway through a 40 MB model otherwise
+            // leaves those megabytes behind for good: the retry writes a fresh
+            // .part and the old one is never looked at again.
+            try { File.Delete(partPath); } catch { /* nothing more to do about it */ }
+            throw;
         }
         File.Move(partPath, destPath, overwrite: true);
 

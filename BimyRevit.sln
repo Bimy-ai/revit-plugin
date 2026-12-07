@@ -1,8 +1,12 @@
-Microsoft Visual Studio Solution File, Format Version 12.00
+﻿Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.5.2.0
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BimyRevit", "BimyRevit.csproj", "{18F61D23-24A7-4E37-94AD-C40C2442CC31}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0543E286-F679-4172-B7AB-FCE2D109386E}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BimyRevit.Tests", "tests\BimyRevit.Tests\BimyRevit.Tests.csproj", "{CE97DFB7-BF23-458B-9229-FEC21B3F5175}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -14,11 +18,18 @@ Global
 		{18F61D23-24A7-4E37-94AD-C40C2442CC31}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{18F61D23-24A7-4E37-94AD-C40C2442CC31}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{18F61D23-24A7-4E37-94AD-C40C2442CC31}.Release|Any CPU.Build.0 = Release|Any CPU
+		{CE97DFB7-BF23-458B-9229-FEC21B3F5175}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{CE97DFB7-BF23-458B-9229-FEC21B3F5175}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{CE97DFB7-BF23-458B-9229-FEC21B3F5175}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{CE97DFB7-BF23-458B-9229-FEC21B3F5175}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {45828C8A-5212-4060-98BB-AAB2D89E0496}
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{CE97DFB7-BF23-458B-9229-FEC21B3F5175} = {0543E286-F679-4172-B7AB-FCE2D109386E}
 	EndGlobalSection
 EndGlobal

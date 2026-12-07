@@ -90,35 +90,47 @@ internal static class SessionStore
         }
     }
 
+    // Historical name, from when the session lived next to the DLL and the
+    // assembly was still called RevitWallsPlugin. On-disk format, not an
+    // identifier: kept verbatim so upgrades from those builds still find it.
+    internal const string LegacyFileName = "RevitWallsPlugin.session.json";
+
     // %LOCALAPPDATA%\BIMy\session.json. Older builds kept this next to the DLL,
     // which meant a plugin UPDATE (the installer replaces that folder) signed the
-    // user out. If the new file doesn't exist yet but an old one does, move it
-    // across once — the DPAPI blob is bound to the Windows user, not the path,
-    // so it still decrypts.
+    // user out.
     private static string ResolvePath()
     {
         var path = BimyPaths.SessionFile;
+        MigrateLegacy(path, Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location));
+        return path;
+    }
+
+    /// <summary>
+    /// Carries a pre-1.1 session file from beside the DLL into
+    /// <paramref name="path"/>, once, if there is one and nothing is there yet
+    /// — the DPAPI blob is bound to the Windows user rather than the path, so it
+    /// still decrypts. Returns true when a file was actually moved across.
+    /// Never throws: failing to migrate costs one re-connect, failing loudly
+    /// would cost the add-in its startup.
+    /// </summary>
+    internal static bool MigrateLegacy(string path, string? legacyDir)
+    {
         try
         {
-            if (!File.Exists(path))
-            {
-                var legacyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-                // Historical name, from when the session lived next to the DLL
-                // and the assembly was still called RevitWallsPlugin. Kept
-                // verbatim so upgrades from those builds still find it.
-                var legacy = legacyDir is null ? null : Path.Combine(legacyDir, "RevitWallsPlugin.session.json");
-                if (legacy is not null && File.Exists(legacy))
-                {
-                    File.Copy(legacy, path, overwrite: false);
-                    Log.Info($"Migrated saved session from {legacy}.");
-                }
-            }
+            if (File.Exists(path) || legacyDir is null) return false;
+            var legacy = Path.Combine(legacyDir, LegacyFileName);
+            if (!File.Exists(legacy)) return false;
+
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.Copy(legacy, path, overwrite: false);
+            Log.Info($"Migrated saved session from {legacy}.");
+            return true;
         }
         catch (Exception ex)
         {
             Log.Warn($"Session migration skipped: {ex.GetType().Name}: {ex.Message}");
+            return false;
         }
-        return path;
     }
 
     private sealed class PersistedSession

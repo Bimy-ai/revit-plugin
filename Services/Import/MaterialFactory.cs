@@ -83,19 +83,13 @@ internal static class MaterialFactory
 
     private static bool TryParseColor(string? hex, out Color color)
     {
-        color = new Color(190, 190, 190);
-        if (string.IsNullOrWhiteSpace(hex)) return false;
-        var s = hex!.TrimStart('#');
-        if (s.Length < 6) return false;
-        try
+        if (HexColor.TryParse(hex, out var r, out var g, out var b))
         {
-            var r = Convert.ToByte(s[..2], 16);
-            var g = Convert.ToByte(s[2..4], 16);
-            var b = Convert.ToByte(s[4..6], 16);
             color = new Color(r, g, b);
             return true;
         }
-        catch { return false; }
+        color = new Color(190, 190, 190);
+        return false;
     }
 
     private static string UniqueName(Document doc, string baseName)

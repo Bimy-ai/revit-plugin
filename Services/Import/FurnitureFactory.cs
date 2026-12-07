@@ -119,25 +119,34 @@ internal static class FurnitureFactory
     /// shared across every object that wears it.</summary>
     private static ElementId PartMaterial(BuildContext ctx, FurnitureMeshPartDto part)
     {
-        var color = string.IsNullOrWhiteSpace(part.Color) ? "#cccccc" : part.Color!;
-        var key = $"@object:{color}:{part.Opacity:0.##}";
+        // Canonical spelling, so "#abc", "#AABBCC" and "aabbcc" are one material
+        // rather than three — and an unparseable colour is a grey prop, not a
+        // lost one.
+        var color = HexColor.Normalize(part.Color) ?? "#cccccc";
+        var transparency = (int)Math.Round((1 - Math.Clamp(part.Opacity, 0, 1)) * 100);
+        // Opacity is part of the material, so it has to be part of its name:
+        // keyed on colour alone, a translucent part and an opaque one of the
+        // same colour would share whichever was created first.
+        var name = transparency > 0 ? $"BIMy Object {color} {transparency}%" : $"BIMy Object {color}";
+        var key = $"@object:{name}";
         if (ctx.Materials.TryGetValue(key, out var cached)) return cached;
         try
         {
             var existing = new FilteredElementCollector(ctx.Doc)
                 .OfClass(typeof(Material))
                 .Cast<Material>()
-                .FirstOrDefault(m => m.Name.Equals($"BIMy Object {color}", StringComparison.OrdinalIgnoreCase));
+                .FirstOrDefault(m => m.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             var id = existing?.Id;
             if (id is null)
             {
-                id = Material.Create(ctx.Doc, $"BIMy Object {color}");
+                id = Material.Create(ctx.Doc, name);
                 var mat = (Material)ctx.Doc.GetElement(id);
-                var s = color.TrimStart('#');
-                mat.Color = new Color(
-                    Convert.ToByte(s[..2], 16), Convert.ToByte(s[2..4], 16), Convert.ToByte(s[4..6], 16));
-                mat.UseRenderAppearanceForShading = false;
-                mat.Transparency = (int)Math.Round((1 - Math.Clamp(part.Opacity, 0, 1)) * 100);
+                if (HexColor.TryParse(color, out var r, out var g, out var b))
+                {
+                    mat.Color = new Color(r, g, b);
+                    mat.UseRenderAppearanceForShading = false;
+                }
+                mat.Transparency = transparency;
             }
             ctx.Materials[key] = id;
             return id;
@@ -176,7 +185,14 @@ internal static class FurnitureFactory
         // Re-orthogonalise: the payload rounds to 3 decimals, and Revit wants a
         // clean frame.
         var y = up.CrossProduct(right);
-        if (y.GetLength() < 1e-6) { right = XYZ.BasisX; y = up.CrossProduct(right); }
+        if (y.GetLength() < 1e-6)
+        {
+            // `right` pointed along `up`. Any axis that isn't parallel to `up`
+            // will do — and picking X unconditionally left an object whose up
+            // vector IS X with a zero frame, which then threw on Normalize.
+            right = Math.Abs(up.X) > 0.9 ? XYZ.BasisY : XYZ.BasisX;
+            y = up.CrossProduct(right);
+        }
         y = y.Normalize();
         right = y.CrossProduct(up).Normalize();
 

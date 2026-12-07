@@ -47,7 +47,38 @@ public sealed class RevitModel
         ReadCommentHandling = JsonCommentHandling.Skip,
     };
 
-    public static RevitModel? Parse(string json) => JsonSerializer.Deserialize<RevitModel>(json, _json);
+    public static RevitModel? Parse(string json)
+    {
+        var model = JsonSerializer.Deserialize<RevitModel>(json, _json);
+        model?.Normalize();
+        return model;
+    }
+
+    /// <summary>
+    /// An explicit <c>null</c> in the JSON overwrites a property's initializer,
+    /// so a payload that spells out <c>"rooms": null</c> would hand the room
+    /// factory a null list and lose that whole build phase to a
+    /// NullReferenceException. "Absent" and "empty" mean the same thing here.
+    /// </summary>
+    private void Normalize()
+    {
+        Project ??= new ProjectInfoDto();
+        Storeys ??= new();
+        Grids ??= new();
+        Materials ??= new();
+        ElementTypes ??= new();
+        Walls ??= new();
+        Openings ??= new();
+        Floors ??= new();
+        Ceilings ??= new();
+        Roofs ??= new();
+        SolidElements ??= new();
+        FurnitureTypes ??= new();
+        Furniture ??= new();
+        Rooms ??= new();
+        Unhandled ??= new();
+        Stats ??= new();
+    }
 }
 
 public sealed class ProjectInfoDto

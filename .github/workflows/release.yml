@@ -63,6 +63,16 @@ jobs:
           -p:Version=${{ steps.v.outputs.version }}
           --disable-build-servers
 
+      # A tag must not be able to publish an installer the tests reject.
+      - name: Test
+        run: >
+          dotnet test tests\BimyRevit.Tests\BimyRevit.Tests.csproj
+          -c Release
+          -p:RevitVersion=${{ env.REVIT_VERSION }}
+          -p:UseLocalRevitApi=false
+          -p:Version=${{ steps.v.outputs.version }}
+          --disable-build-servers
+
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 

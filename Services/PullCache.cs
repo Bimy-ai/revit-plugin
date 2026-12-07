@@ -138,7 +138,22 @@ internal static class PullCache
 
     private static void Write(CacheFile file)
     {
-        try { File.WriteAllText(BimyPaths.PullCacheFile, JsonSerializer.Serialize(file, _json)); }
-        catch (Exception ex) { Log.Warn($"Could not write pull cache: {ex.GetType().Name}: {ex.Message}"); }
+        // Through a sibling file and a move, for the same reason the downloader
+        // does it: a half-written pulls.json reads as a corrupt one, and a
+        // corrupt one forgets every .rvt this machine has — so the next pull
+        // writes "Tower (2).rvt" beside the file the user has been editing
+        // instead of offering to replace it.
+        var path = BimyPaths.PullCacheFile;
+        var temp = path + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, JsonSerializer.Serialize(file, _json));
+            File.Move(temp, path, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Could not write pull cache: {ex.GetType().Name}: {ex.Message}");
+            try { File.Delete(temp); } catch { /* best effort */ }
+        }
     }
 }

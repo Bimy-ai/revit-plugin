@@ -69,17 +69,6 @@ internal static class ProjectPickerDialog
 
     private static readonly Brush Subtle = Frozen(Color.FromRgb(0x78, 0x78, 0x78));
 
-    /// <summary>One list row. Public getters only — the list is rebuilt, never mutated.</summary>
-    internal sealed class Row
-    {
-        public string ProjectId { get; init; } = string.Empty;
-        public string Name { get; init; } = string.Empty;
-        public string Emoji { get; init; } = "🏗";
-        public string Subtitle { get; init; } = string.Empty;
-        /// <summary>Lower-cased haystack the search box filters against.</summary>
-        public string SearchKey { get; init; } = string.Empty;
-    }
-
     public static PickResult? Show(
         IntPtr revitMainWindow,
         BimyEnvironment env,
@@ -134,7 +123,7 @@ internal static class ProjectPickerDialog
         AddPlaceholder(search, "Search projects…");
 
         // ── The list ─────────────────────────────────────────────────────────
-        var rows = BuildRows(projects, env);
+        var rows = ProjectRows.Build(projects, env);
         var list = new ListBox
         {
             ItemTemplate = (DataTemplate)XamlReader.Parse(RowTemplateXaml),
@@ -168,7 +157,7 @@ internal static class ProjectPickerDialog
             var needle = search.Text?.Trim().ToLowerInvariant() ?? string.Empty;
             view.Filter = needle.Length == 0
                 ? null
-                : o => o is Row r && r.SearchKey.Contains(needle, StringComparison.Ordinal);
+                : o => o is ProjectRow r && r.SearchKey.Contains(needle, StringComparison.Ordinal);
             var anyVisible = view.Cast<object>().Any();
             emptyNote.Visibility = anyVisible ? Visibility.Collapsed : Visibility.Visible;
             if (anyVisible && list.SelectedItem is null) list.SelectedIndex = 0;
@@ -243,11 +232,11 @@ internal static class ProjectPickerDialog
         // ── Wiring ───────────────────────────────────────────────────────────
         list.SelectionChanged += (_, _) =>
         {
-            openInBimy.IsEnabled = list.SelectedItem is Row;
+            openInBimy.IsEnabled = list.SelectedItem is ProjectRow;
             // Picking from the list and typing an id are two ways to say the
             // same thing; letting both hold a value at once means the dialog
             // has to guess. Selecting clears the box.
-            if (list.SelectedItem is Row && !string.IsNullOrWhiteSpace(manual.Text)) manual.Clear();
+            if (list.SelectedItem is ProjectRow && !string.IsNullOrWhiteSpace(manual.Text)) manual.Clear();
         };
 
         manual.TextChanged += (_, _) =>
@@ -257,14 +246,14 @@ internal static class ProjectPickerDialog
 
         openInBimy.Click += (_, _) =>
         {
-            if (list.SelectedItem is not Row row) return;
+            if (list.SelectedItem is not ProjectRow row) return;
             OpenInBrowser(BimyEnvironments.ProjectWebUrl(env, row.ProjectId));
         };
 
         void Commit()
         {
             var typed = BimyId.Extract(manual.Text);
-            var row = list.SelectedItem as Row;
+            var row = list.SelectedItem as ProjectRow;
 
             // Order matters: text that was typed but doesn't parse gets the
             // specific complaint, not the generic "pick something" — the user
@@ -301,7 +290,7 @@ internal static class ProjectPickerDialog
         {
             // Only a double-click ON a row counts; on empty list space it would
             // otherwise load whatever happened to still be selected.
-            if (list.SelectedItem is Row && e.OriginalSource is DependencyObject src && HitRow(src)) Commit();
+            if (list.SelectedItem is ProjectRow && e.OriginalSource is DependencyObject src && HitRow(src)) Commit();
         };
 
         window.Content = root;
@@ -324,52 +313,6 @@ internal static class ProjectPickerDialog
         window.Loaded += (_, _) => search.Focus();
 
         return window.ShowDialog() == true ? result : null;
-    }
-
-    private static List<Row> BuildRows(IReadOnlyList<BimyProject> projects, BimyEnvironment env)
-    {
-        var rows = new List<Row>(projects.Count);
-        var pulls = PullCache.GetAll(env);
-
-        foreach (var p in projects)
-        {
-            if (string.IsNullOrWhiteSpace(p.Id)) continue;
-
-            pulls.TryGetValue(p.Id!, out var pulled);
-
-            var parts = new List<string>();
-            if (p.Touched is not null)
-                parts.Add("Edited " + Ago(p.Touched));
-            if (pulled?.PulledAt is not null)
-                parts.Add("pulled here " + Ago(pulled.PulledAt));
-            parts.Add(p.Id!);
-
-            rows.Add(new Row
-            {
-                ProjectId = p.Id!,
-                Name = p.DisplayName,
-                Emoji = string.IsNullOrWhiteSpace(p.Emoji) ? "🏗" : p.Emoji!,
-                Subtitle = string.Join("  ·  ", parts),
-                SearchKey = (p.DisplayName + " " + p.Id).ToLowerInvariant(),
-            });
-        }
-
-        // The server's newest-first order — every row is equally pullable.
-        return rows;
-    }
-
-    /// <summary>Compact relative time ("3 minutes ago", "yesterday", "12 Mar 2026").</summary>
-    private static string Ago(DateTimeOffset? when)
-    {
-        if (when is null) return "at an unknown time";
-        var delta = DateTimeOffset.Now - when.Value;
-        if (delta < TimeSpan.Zero) return "just now";
-        if (delta.TotalMinutes < 1) return "just now";
-        if (delta.TotalMinutes < 60) return $"{(int)delta.TotalMinutes} min ago";
-        if (delta.TotalHours < 24) return $"{(int)delta.TotalHours} h ago";
-        if (delta.TotalDays < 2) return "yesterday";
-        if (delta.TotalDays < 30) return $"{(int)delta.TotalDays} days ago";
-        return when.Value.ToLocalTime().ToString("d MMM yyyy", CultureInfo.CurrentCulture);
     }
 
     /// <summary>True when the clicked element sits inside a list row (not the empty area below).</summary>

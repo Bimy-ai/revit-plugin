@@ -52,25 +52,25 @@ internal static class RevitNativeImporter
                         progress.Report($"Downloading the model… {PullUx.Megabytes(bytes)}")),
                     ct: default));
         }
-        catch (BimyFetchException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        // Two meanings share the 404: a current API saying the project is empty
+        // (its body names `nothing_to_load`), or an older deployment without
+        // the route at all (a framework 404). The second still serves IFC —
+        // keep that pull working. PullRouting owns that call; anything it can't
+        // place falls through to the failure below.
+        catch (BimyFetchException ex) when (PullRouting.ForFetchFailure(ex) != PayloadFetchRoute.Fail)
         {
-            // Two meanings share the status: a current API saying the project
-            // is empty (its body names `nothing_to_load`), or an older
-            // deployment without the route at all (a framework 404). The second
-            // still serves IFC — keep that pull working.
-            if (ex.RawBody.Contains("nothing_to_load", StringComparison.OrdinalIgnoreCase))
+            switch (PullRouting.ForFetchFailure(ex))
             {
-                PullUx.ShowNothingToLoad(env, projectId, ex.ServerMessage);
-                return Result.Cancelled;
+                case PayloadFetchRoute.NothingToLoad:
+                    PullUx.ShowNothingToLoad(env, projectId, ex.ServerMessage);
+                    return Result.Cancelled;
+                case PayloadFetchRoute.SessionRejected:
+                    PullUx.ShowSessionRejected();
+                    return Result.Cancelled;
+                default:
+                    Log.Info("revit-model answered 404 without the nothing_to_load marker — likely an older API. Falling back to IFC.");
+                    return RevitIfcImporter.Run(uiApp, env, pick, token, ref message);
             }
-            Log.Info("revit-model answered 404 without the nothing_to_load marker — likely an older API. Falling back to IFC.");
-            return RevitIfcImporter.Run(uiApp, env, pick, token, ref message);
-        }
-        catch (BimyFetchException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized
-                                         || ex.StatusCode == HttpStatusCode.Forbidden)
-        {
-            PullUx.ShowSessionRejected();
-            return Result.Cancelled;
         }
         catch (Exception ex)
         {
@@ -123,19 +123,14 @@ internal static class RevitNativeImporter
             Log.Error("Could not parse the native model payload — falling back to IFC.", ex);
             return RevitIfcImporter.Run(uiApp, env, pick, token, ref message);
         }
-        if (model is null || !string.IsNullOrEmpty(model.Fallback))
+        if (PullRouting.ForPayload(model, out var detour) == PayloadRoute.FallBackToIfc)
         {
-            Log.Info($"Server directed this project to the IFC path"
-                     + (model?.Fallback is null ? "." : $" (fallback: {model.Fallback})."));
+            Log.Info($"Handing this project to the IFC path: {detour}.");
             return RevitIfcImporter.Run(uiApp, env, pick, token, ref message);
         }
-        if (model.Schema != RevitModel.ExpectedSchema)
-        {
-            Log.Warn($"Unknown payload schema '{model.Schema}' — falling back to IFC.");
-            return RevitIfcImporter.Run(uiApp, env, pick, token, ref message);
-        }
+        var payload = model!; // ForPayload only says Build for a real payload.
 
-        var projectName = PullUx.ResolveProjectName(pick, download, cached, projectId, model.Project.Name);
+        var projectName = PullUx.ResolveProjectName(pick, download, cached, projectId, payload.Project.Name);
 
         // ── 4. Choose where the .rvt lands, BEFORE building ──────────────────
         var target = TargetPath.Resolve(projectName, cached?.RvtPath);
@@ -149,10 +144,10 @@ internal static class RevitNativeImporter
         NativeModelBuilder.Result built;
         try
         {
-            Log.Info($"Building native model: {model.Stats.GetValueOrDefault("walls")} walls, "
-                     + $"{model.Stats.GetValueOrDefault("floors")} floors, "
-                     + $"{model.Stats.GetValueOrDefault("rooms")} rooms declared.");
-            built = NativeModelBuilder.Build(uiApp.Application, model, projectId);
+            Log.Info($"Building native model: {payload.Stats.GetValueOrDefault("walls")} walls, "
+                     + $"{payload.Stats.GetValueOrDefault("floors")} floors, "
+                     + $"{payload.Stats.GetValueOrDefault("rooms")} rooms declared.");
+            built = NativeModelBuilder.Build(uiApp.Application, payload, projectId);
         }
         catch (Exception ex)
         {
@@ -191,30 +186,8 @@ internal static class RevitNativeImporter
             RvtPath = target,
         });
 
-        var detail = BuildDetail(built, model);
+        var detail = PullSummary.Detail(built.Counts, built.Warnings, payload.Stats);
         return PullUx.Deliver(uiApp, target, projectName, pick.Mode, built.Counts, republished: true, ref message, detail);
-    }
-
-    private static string? BuildDetail(NativeModelBuilder.Result built, RevitModel model)
-    {
-        var lines = new List<string>();
-        var declared = model.Stats.GetValueOrDefault("walls")
-                       + model.Stats.GetValueOrDefault("floors")
-                       + model.Stats.GetValueOrDefault("ceilings")
-                       + model.Stats.GetValueOrDefault("roofs");
-        var builtCount = built.Counts.GetValueOrDefault("Walls")
-                         + built.Counts.GetValueOrDefault("Floors")
-                         + built.Counts.GetValueOrDefault("Ceilings")
-                         + built.Counts.GetValueOrDefault("Roofs");
-        if (declared > builtCount)
-            lines.Add($"{declared - builtCount} element(s) could not be built — see the log.");
-        if (built.Warnings.Count > 0)
-        {
-            lines.Add("Warnings:");
-            lines.AddRange(built.Warnings.Take(12).Select(w => " · " + w));
-            if (built.Warnings.Count > 12) lines.Add($" · …and {built.Warnings.Count - 12} more (see the log).");
-        }
-        return lines.Count == 0 ? null : string.Join("\n", lines);
     }
 
     private static bool AskIfcFallback(string error)

@@ -26,6 +26,12 @@ internal static class NativeModelBuilder
         if (model.Storeys.Count == 0)
             throw new InvalidOperationException("The payload has no storeys — nothing to build.");
 
+        // Before any factory reads a coordinate: put the building on Revit's
+        // origin instead of wherever the app's frame happens to place it.
+        var centred = PlanCentering.Center(model);
+        if (!centred.IsNegligible)
+            Log.Info($"Centred the plan on the project origin (moved {centred}).");
+
         var doc = NewDocument(app);
         try
         {

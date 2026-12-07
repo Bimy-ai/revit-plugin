@@ -58,6 +58,39 @@ internal sealed class BuildContext
     public ElementId MaterialId(string? payloadId)
         => payloadId is not null && Materials.TryGetValue(payloadId, out var id) ? id : ElementId.InvalidElementId;
 
+    /// <summary>
+    /// The material a wall layer gets when the payload didn't really choose one
+    /// — Revit's own "Default Wall", reused from the template when it ships it
+    /// (it usually does) and created once if it doesn't. See
+    /// <see cref="WallDefaults"/>.
+    /// </summary>
+    public ElementId DefaultWallMaterial()
+    {
+        if (_defaultWallMaterial is not null) return _defaultWallMaterial;
+
+        try
+        {
+            var existing = new FilteredElementCollector(Doc)
+                .OfClass(typeof(Material))
+                .Cast<Material>()
+                .FirstOrDefault(m => m.Name.Equals(WallDefaults.DefaultMaterialName, StringComparison.OrdinalIgnoreCase));
+            if (existing is not null) return _defaultWallMaterial = existing.Id;
+
+            var id = Material.Create(Doc, WallDefaults.DefaultMaterialName);
+            var created = (Material)Doc.GetElement(id);
+            created.Color = new Color(200, 200, 200);
+            created.UseRenderAppearanceForShading = false;
+            return _defaultWallMaterial = id;
+        }
+        catch (Exception ex)
+        {
+            Warn($"Could not provide the '{WallDefaults.DefaultMaterialName}' material: {ex.Message}");
+            return _defaultWallMaterial = ElementId.InvalidElementId;
+        }
+    }
+
+    private ElementId? _defaultWallMaterial;
+
     public Dictionary<string, WallType> WallTypes { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, FloorType> FloorTypes { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, CeilingType> CeilingTypes { get; } = new(StringComparer.Ordinal);

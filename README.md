@@ -78,11 +78,16 @@ For a building **drawn in BIMy**, the API serves a parametric payload
 (`bimy-revit-model/1`) written by the same generator that powers the app's IFC
 export — the one authority on what the building is. The add-in maps it ~1:1
 onto Revit API calls: walls on their drawn reference lines (arcs included),
-doors and windows as family instances hosted at their real centres, floors and
+doors and windows as family instances **hosted in** their wall — placed on its
+location curve and then checked, because a door Revit merely put *next to* a
+wall cuts nothing and needs "Pick New Host" by hand — one Revit type per
+distinct opening size (a door's width and height *are* its type), floors and
 ceilings as sketch loops with the app's offsets, roofs as footprint roofs with
 `DefinesSlope` on exactly the eaves the app computed, rooms placed inside their
-derived boundaries, grids, layered compound types, and materials under Revit
-template names. Revit itself does the joining, hosting, cutting and flooding —
+derived boundaries, grids, layered compound types copied from Revit's own
+**Generic** type, and materials under Revit template names. The plan is
+**centred on the project origin** on the way in, so a building the app places
+40 m from zero still opens in front of you. Revit itself does the joining, hosting, cutting and flooding —
 which is precisely what makes the result feel authored rather than imported.
 
 An earlier native importer died of **drift**: it re-derived geometry from raw
@@ -239,6 +244,8 @@ revit-plugin/
 │   ├── RevitNativeImporter.cs   # THE pull: payload → native build → open/link
 │   ├── RevitIfcImporter.cs      # the IFC fallback (imported models, old APIs)
 │   ├── PullUx.cs                # dialogs + open/link delivery both paths share
+│   ├── PullRouting.cs           # native / IFC / nothing-to-load decisions
+│   ├── PullSummary.cs           # declared-vs-built, and what was lost
 │   ├── Import/
 │   │   ├── NativeModelBuilder.cs    # new doc from the user's template; phases
 │   │   ├── BuildContext.cs          # levels/materials/types/walls registries
@@ -254,7 +261,13 @@ revit-plugin/
 │   │   ├── FurnitureFactory.cs      # catalog objects: shared DirectShapeTypes
 │   │   ├── RoomFactory.cs           # rooms at the app's interior points
 │   │   ├── ImportGeometry.cs        # mm→ft, rings→CurveLoops, arcs
+│   │   ├── PlanGeometry.cs          # the same arithmetic, Revit-free + tested
+│   │   ├── PlanCentering.cs         # put the building on Revit's origin
+│   │   ├── OpeningSize.cs           # a door's real size → its Revit type
+│   │   ├── WallDefaults.cs          # copy Generic, material "Default Wall"
 │   │   ├── ParamSet.cs              # guarded parameter writes
+│   │   ├── FailurePolicy.cs         # attempt/escalation rules, Revit-free
+│   │   ├── UnattendedFailureHandler.cs
 │   │   └── SuppressWarningsPreprocessor.cs
 │   ├── TargetPath.cs            # where the .rvt lands, without clobbering work
 │   ├── PullCache.cs             # per-project ETag + local .rvt + last-pulled
@@ -263,15 +276,20 @@ revit-plugin/
 │   ├── BimyFetchException.cs    # non-2xx with the server's own message
 │   ├── BimyPaths.cs             # %LOCALAPPDATA%\BIMy — everything we write
 │   ├── BimyId.cs                # project id out of whatever was pasted
+│   ├── HexColor.cs              # the payload's colours → bytes
 │   ├── Session.cs               # SessionStore (DPAPI-encrypted)
 │   ├── SessionState.cs          # in-process session + RefreshAsync()
 │   └── Log.cs                   # thread-safe append-only file logger
 │
-└── UI/
-    ├── BimyRibbon.cs            # panel: large Load button + stacked session items
-    ├── ProjectPickerDialog.cs   # the project list, search, mode
-    ├── ProgressWindow.cs        # modal progress for the network phase
-    └── SetApiTokenDialog.cs     # environment + token
+├── UI/
+│   ├── BimyRibbon.cs            # panel: large Load button + stacked session items
+│   ├── ProjectPickerDialog.cs   # the project list, search, mode
+│   ├── ProjectRows.cs           # what each picker row says (Revit-free)
+│   ├── RelativeTime.cs          # "3 min ago" / "yesterday"
+│   ├── ProgressWindow.cs        # modal progress for the network phase
+│   └── SetApiTokenDialog.cs     # environment + token
+│
+└── tests/BimyRevit.Tests/       # xUnit; see Tests below
 ```
 
 ---
@@ -355,6 +373,81 @@ it was running. It never uploads anything.
 Other flags: `-RevitVersion 2025`, `-AllUsers`, `-NoRestart`,
 `-Configuration Debug` (with `-Fast`).
 
+### Tests
+
+```powershell
+dotnet test                                   # the whole solution
+dotnet test tests\BimyRevit.Tests             # just the tests
+dotnet test tests\BimyRevit.Tests --filter FullyQualifiedName~PullRouting
+```
+
+They run in under a second, need no Revit, and run in CI on every push — a
+failing test stops the run before an installer is packaged.
+
+A Revit add-in can't be tested end to end outside Revit: `RevitAPI.dll` is a
+reference assembly over a host process, so anything that constructs a `Wall` or
+touches a `Document` only works inside Revit (that is what
+[the self-test below](#testing-the-ifc-fallback-unattended) is for). What *can*
+be tested is everything that decides what happens — and that is where the bugs
+have actually been:
+
+| Covered | Why it earns a test |
+| --- | --- |
+| `PullRouting` | Which pull a project gets. A 404 means "nothing drawn yet" **or** "this API predates the native route"; getting it backwards either breaks every pull against an older server or blames the user's empty project. |
+| `RevitModel` (payload) | The client half of the `bimy-revit-model/1` contract with the app: field names, units, and an absent or `null` section meaning "none" rather than a lost build phase. |
+| `JsonFetcher` | Real sockets against a local server: conditional `If-None-Match` pulls, a bodiless 304, the server's own error message, and a transfer that dies halfway through without leaving a truncated model behind. |
+| `PullCache` | Per-environment ETags and `.rvt` paths — the record that makes a re-pull one round trip, and whose loss makes the next pull write `Tower (2).rvt` beside the file you were editing. |
+| `SessionStore` | The token is never on disk in the clear, nothing unreadable throws, and a pre-1.1 session still migrates and decrypts. |
+| `TargetPath` | The no-clobber rules: the folder a re-pull reuses, the free name beside an existing file, and whether a file open in Revit can be replaced at all. |
+| `PlanGeometry` | Ring clean-up, winding and arc sweeps: a reversed hole or an arc bulging the long way round is invisible in plan and wrong in 3D. |
+| `FailurePolicy` | The escalation that keeps an unattended IFC import from hanging on Revit's error dialog — and from looping for ever on a fix that doesn't stick. |
+| `BimyPaths`, `BimyId`, `HexColor`, `PullSummary`, `ProjectRows`, `RelativeTime`, `BimyEnvironments` | Input the add-in doesn't control: pasted URLs, project names Windows refuses as file names, colours in three spellings, and what the summary admits it lost. |
+
+Two conventions keep this working:
+
+- **Revit-free logic belongs in a Revit-free file.** `ImportGeometry` converts
+  and constructs; `PlanGeometry` does the arithmetic. `UnattendedFailureHandler`
+  talks to `FailuresAccessor`; `FailurePolicy` holds the rules. New logic that
+  can be written without a `Document` should be, so it can be tested.
+- **The tests never touch your own state.** `BIMY_DATA_DIR` relocates
+  everything the add-in writes (see [State and persistence](#state-and-persistence));
+  the suite points it at a temp folder before any add-in code runs.
+
+### Running a pull inside Revit, unattended
+
+The questions that matter most about a pull can only be answered by a finished
+Revit model: *is that door actually hosted in its wall? does it carry the
+opening's own size? where did the building land?* The unit tests cannot see any
+of that, and reaching it by hand costs a sign-in, the picker and a save prompt.
+
+Build with `-p:SelfTest=true` (compiled out of every normal build), copy the
+DLL into the Addins folder, and start Revit with the payload to build:
+
+```powershell
+dotnet build -c Release -p:SelfTest=true
+$env:BIMY_SELFTEST_MODEL = 'C:\path\payload.json'   # the API's own response
+$env:BIMY_SELFTEST_RVT   = 'C:\path\out.rvt'
+& 'C:\Program Files\Autodesk\Revit 2026\Revit.exe'
+```
+
+Revit starts, builds the payload natively, saves the `.rvt`, writes
+`out.rvt.selftest.txt` and exits. The report's first line is `PASS` or `FAIL`,
+followed by what `Services/NativeChecks` asked of the finished model: every
+door and window hosted by a wall *and* listed among that wall's inserts, one
+Revit type per distinct payload size with each instance carrying the size of
+the opening it stands in, the plan centred on the origin, placeholder wall
+materials replaced by "Default Wall", and floors and ceilings still carrying
+their layers. Every one of those checks is there because it once shipped
+broken.
+
+Save a payload to feed it with:
+
+```powershell
+$t = '<api token>'
+Invoke-RestMethod -Uri "https://bimy.app/api/export/revit-model/$projectId" `
+  -Headers @{ Authorization = "Bearer $t" } -OutFile payload.json
+```
+
 ### Testing the IFC fallback unattended
 
 The IFC fallback never waits on Revit's "errors must be addressed" dialog:
@@ -362,15 +455,12 @@ The IFC fallback never waits on Revit's "errors must be addressed" dialog:
 own fix to each error (unjoin before delete), and rolls back at once if an error
 has no way out, after which the import is retried without wall auto-join.
 
-To exercise that against a real file without clicking through the picker, build
-with `-p:SelfTest=true` (compiled out of every normal build), copy the DLL into
-the Addins folder, and start Revit with two variables set:
+Same harness, pointed at an IFC instead:
 
 ```powershell
-dotnet build -c Release -p:SelfTest=true
 $env:BIMY_SELFTEST_IFC = 'C:\path\model.ifc'
 $env:BIMY_SELFTEST_RVT = 'C:\path\out.rvt'
-& 'C:\Program Files\Autodesk\Revit 2027\Revit.exe'
+& 'C:\Program Files\Autodesk\Revit 2026\Revit.exe'
 ```
 
 Revit converts the file, writes `out.rvt.selftest.txt` (first line `PASS` or
@@ -459,6 +549,11 @@ people out).
 | `models\<projectId>\model.json` | The downloaded native payload. Scratch — safe to delete. |
 | `models\<projectId>\model.ifc` | The downloaded IFC (fallback path). Scratch — safe to delete. |
 | `bimy.log` | Append-only run log. Never auto-truncated. |
+
+Set **`BIMY_DATA_DIR`** to put all of that somewhere else — a machine whose
+`%LOCALAPPDATA%` is redirected somewhere unusable, or a test run that must not
+touch your real session (which is how the [tests](#tests) use it). The add-in
+reads it once, at start-up.
 
 Pulled Revit files go to `Documents\BIMy Models\` unless you choose otherwise.
 
@@ -558,6 +653,9 @@ A few conventions worth knowing before you send a patch:
 - **CI must stay Revit-free.** Anything that only compiles against a real
   `RevitAPI.dll` on disk breaks the build for every contributor without Revit.
   Check with `dotnet build -c Release -p:UseLocalRevitApi=false`.
+- **New decisions come with a test.** Routing, parsing, naming, caching and
+  arithmetic can all be written without a `Document` — see [Tests](#tests) —
+  and `dotnet test` has to stay green for CI to package anything.
 - **Don't touch the DPAPI entropy string or the legacy session file name** in
   `Services/Session.cs`. They are on-disk format, not identifiers; changing
   either silently signs every existing user out.

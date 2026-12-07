@@ -61,7 +61,7 @@ internal static class TypeFactory
 
         var wt = DuplicateWallBase(ctx, $"BIMy Wall {bucket} mm");
         ApplyLayers(ctx, wt.GetCompoundStructure(), cs => wt.SetCompoundStructure(cs),
-            SingleLayer(bucket, wall.MaterialId), $"BIMy Wall {bucket} mm");
+            SingleLayer(bucket, wall.MaterialId), $"BIMy Wall {bucket} mm", wallLike: true);
         ctx.WallTypes[key] = wt;
         return wt;
     }
@@ -70,24 +70,25 @@ internal static class TypeFactory
     {
         var wt = DuplicateWallBase(ctx, t.Name ?? "BIMy Wall");
         ApplyLayers(ctx, wt.GetCompoundStructure(), cs => wt.SetCompoundStructure(cs),
-            t.Layers, t.Name ?? t.Id);
+            t.Layers, t.Name ?? t.Id, wallLike: true);
         return wt;
     }
 
+    /// <summary>
+    /// A copy of Revit's own Generic wall, rather than of whichever type the
+    /// template happens to call default — see <see cref="WallDefaults"/>.
+    /// </summary>
     private static WallType DuplicateWallBase(BuildContext ctx, string name)
     {
         var doc = ctx.Doc;
-        var basic = new FilteredElementCollector(doc)
+        var baseType = new FilteredElementCollector(doc)
             .OfClass(typeof(WallType))
             .Cast<WallType>()
             .Where(w => w.Kind == WallKind.Basic)
-            .ToList();
-        var baseType =
-            (doc.GetElement(doc.GetDefaultElementTypeId(ElementTypeGroup.WallType)) as WallType)
-                is { Kind: WallKind.Basic } def
-            ? def
-            : basic.FirstOrDefault()
-              ?? throw new InvalidOperationException("The template has no basic wall type to build from.");
+            .OrderBy(w => WallDefaults.BaseTypeRank(w.Name))
+            .ThenBy(w => w.Name, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault()
+            ?? throw new InvalidOperationException("The template has no basic wall type to build from.");
         return (WallType)baseType.Duplicate(UniqueTypeName(doc, typeof(WallType), name));
     }
 
@@ -120,7 +121,8 @@ internal static class TypeFactory
                 .FirstOrDefault(f => !f.IsFoundationSlab)
             ?? throw new InvalidOperationException("The template has no floor type to build from.");
         var ft = (FloorType)baseType.Duplicate(UniqueTypeName(doc, typeof(FloorType), t.Name ?? "BIMy Floor"));
-        ApplyLayers(ctx, ft.GetCompoundStructure(), cs => ft.SetCompoundStructure(cs), t.Layers, t.Name ?? t.Id);
+        ApplyLayers(ctx, ft.GetCompoundStructure(), cs => ft.SetCompoundStructure(cs), t.Layers, t.Name ?? t.Id,
+            wallLike: false);
         return ft;
     }
 
@@ -152,7 +154,8 @@ internal static class TypeFactory
             .FirstOrDefault()
             ?? throw new InvalidOperationException("The template has no ceiling type to build from.");
         var ct = (CeilingType)baseType.Duplicate(UniqueTypeName(doc, typeof(CeilingType), t.Name ?? "BIMy Ceiling"));
-        ApplyLayers(ctx, ct.GetCompoundStructure(), cs => ct.SetCompoundStructure(cs), t.Layers, t.Name ?? t.Id);
+        ApplyLayers(ctx, ct.GetCompoundStructure(), cs => ct.SetCompoundStructure(cs), t.Layers, t.Name ?? t.Id,
+            wallLike: false);
         return ct;
     }
 
@@ -184,7 +187,8 @@ internal static class TypeFactory
             .FirstOrDefault()
             ?? throw new InvalidOperationException("The template has no roof type to build from.");
         var rt = (RoofType)baseType.Duplicate(UniqueTypeName(doc, typeof(RoofType), t.Name ?? "BIMy Roof"));
-        ApplyLayers(ctx, rt.GetCompoundStructure(), cs => rt.SetCompoundStructure(cs), t.Layers, t.Name ?? t.Id);
+        ApplyLayers(ctx, rt.GetCompoundStructure(), cs => rt.SetCompoundStructure(cs), t.Layers, t.Name ?? t.Id,
+            wallLike: false);
         return rt;
     }
 
@@ -200,13 +204,19 @@ internal static class TypeFactory
     /// Falls back to resizing the base type's core when Revit rejects the new
     /// structure (templates can lock layer rules) — the element still builds at
     /// the right TOTAL thickness, just without the layer split.
+    ///
+    /// <paramref name="wallLike"/> separates the two things Revit insists on:
+    /// only walls may carry an end-cap condition (a floor or ceiling built with
+    /// one is rejected outright, which is what cost every imported floor its
+    /// layers), and only walls take the "Default Wall" material substitution.
     /// </summary>
     private static void ApplyLayers(
         BuildContext ctx,
         CompoundStructure? current,
         Action<CompoundStructure> apply,
         IReadOnlyList<TypeLayerDto>? layers,
-        string label)
+        string label,
+        bool wallLike)
     {
         if (current is null) return; // curtain-ish base type — leave as duplicated
         var wanted = (layers ?? new List<TypeLayerDto>())
@@ -219,8 +229,16 @@ internal static class TypeFactory
             var built = wanted.Select(l => new CompoundStructureLayer(
                 ImportGeometry.Ft(l.ThicknessMm),
                 FunctionOf(l),
-                ctx.MaterialId(l.MaterialId))).ToList();
+                MaterialFor(ctx, l, wallLike))).ToList();
             var cs = CompoundStructure.CreateSimpleCompoundStructure(built);
+            if (!wallLike)
+            {
+                // Floors, ceilings and roofs have no ends to cap, and Revit
+                // refuses a structure that claims otherwise:
+                // "Input compound structure has wrong EndCap condition for this
+                // element type."
+                try { cs.EndCap = EndCapCondition.NoEndCap; } catch { /* older API — try as built */ }
+            }
             // Mark the thickest layer the structural core, which is what the
             // app's "Structure" function means and what keeps Revit's wrapping
             // rules sensible.
@@ -250,6 +268,15 @@ internal static class TypeFactory
         }
     }
 
+    /// <summary>
+    /// The layer's material: what the payload says, except for a wall whose
+    /// material the app never really chose — see <see cref="WallDefaults"/>.
+    /// </summary>
+    private static ElementId MaterialFor(BuildContext ctx, TypeLayerDto layer, bool wallLike)
+        => wallLike && WallDefaults.WantsRevitDefaultMaterial(layer.MaterialId)
+            ? ctx.DefaultWallMaterial()
+            : ctx.MaterialId(layer.MaterialId);
+
     private static MaterialFunctionAssignment FunctionOf(TypeLayerDto l) => l.Function switch
     {
         "Structure" => MaterialFunctionAssignment.Structure,
@@ -275,9 +302,10 @@ internal static class TypeFactory
     {
         var isDoor = op.Kind == "door";
         var dto = op.TypeId is not null && ctx.TypeDtos.TryGetValue(op.TypeId, out var t) ? t : null;
-        var w = dto?.WidthMm > 0 ? dto.WidthMm : op.WidthMm;
-        var h = dto?.HeightMm > 0 ? dto.HeightMm : op.HeightMm;
-        var key = $"{op.Kind}:{op.TypeId ?? $"{Math.Round(w)}x{Math.Round(h)}"}";
+        // The OPENING's size, not its type's: one payload type covers every
+        // door in an imported floorplan. See OpeningSize.
+        var size = OpeningSize.Effective(op, dto);
+        var key = OpeningSize.SymbolKey(op, size);
         if (ctx.OpeningSymbols.TryGetValue(key, out var cached)) return cached;
 
         var baseSymbol = FindBaseSymbol(ctx, isDoor);
@@ -287,17 +315,21 @@ internal static class TypeFactory
             return null;
         }
 
+        var name = OpeningSize.SymbolName(op, dto, size);
         FamilySymbol symbol;
         try
         {
-            var name = dto?.Name is { Length: > 0 } typedName
-                ? typedName
-                : $"BIMy {(isDoor ? "Door" : "Window")} {Math.Round(w)}×{Math.Round(h)}";
             symbol = (FamilySymbol)baseSymbol.Duplicate(UniqueTypeName(ctx.Doc, typeof(FamilySymbol), name));
         }
-        catch
+        catch (Exception ex)
         {
-            symbol = baseSymbol; // duplication refused — size the shared one
+            // Sizing the shared base symbol instead would resize every opening
+            // already placed on it. A plain wall opening of the right size is
+            // the honest answer, and the summary counts it as one.
+            ctx.Warn($"Could not create the {(isDoor ? "door" : "window")} type '{name}' "
+                     + $"({ex.Message}) — that opening becomes a plain hole.");
+            ctx.OpeningSymbols[key] = null;
+            return null;
         }
 
         var widthSet = ParamSet.TrySetFirst(symbol,
@@ -305,18 +337,32 @@ internal static class TypeFactory
                 ? new[] { BuiltInParameter.DOOR_WIDTH, BuiltInParameter.WINDOW_WIDTH, BuiltInParameter.FAMILY_WIDTH_PARAM }
                 : new[] { BuiltInParameter.WINDOW_WIDTH, BuiltInParameter.DOOR_WIDTH, BuiltInParameter.FAMILY_WIDTH_PARAM },
             new[] { "Width", "Rough Width" },
-            ImportGeometry.Ft(w));
+            ImportGeometry.Ft(size.WidthMm));
         var heightSet = ParamSet.TrySetFirst(symbol,
             isDoor
                 ? new[] { BuiltInParameter.DOOR_HEIGHT, BuiltInParameter.WINDOW_HEIGHT, BuiltInParameter.FAMILY_HEIGHT_PARAM }
                 : new[] { BuiltInParameter.WINDOW_HEIGHT, BuiltInParameter.DOOR_HEIGHT, BuiltInParameter.FAMILY_HEIGHT_PARAM },
             new[] { "Height", "Rough Height" },
-            ImportGeometry.Ft(h));
+            ImportGeometry.Ft(size.HeightMm));
         if (!widthSet || !heightSet)
             ctx.Warn($"{(isDoor ? "Door" : "Window")} type '{symbol.Name}': the family exposes no "
                 + $"{(widthSet ? "height" : "width")} parameter — instances keep the family's own size.");
 
-        try { if (!symbol.IsActive) symbol.Activate(); } catch { /* non-fatal */ }
+        try
+        {
+            if (!symbol.IsActive)
+            {
+                symbol.Activate();
+                // Activation only lands on the next regeneration, and creating
+                // an instance from an unactivated symbol throws.
+                ctx.Doc.Regenerate();
+            }
+        }
+        catch (Exception ex)
+        {
+            ctx.Warn($"Could not activate '{symbol.Name}': {ex.Message}");
+        }
+
         ctx.OpeningSymbols[key] = symbol;
         return symbol;
     }

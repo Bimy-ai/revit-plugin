@@ -24,9 +24,7 @@ internal static class TargetPath
     public static string? Resolve(string projectName, string? previousPath)
     {
         Directory.CreateDirectory(BimyPaths.DefaultSaveRoot);
-        var preferred = previousPath is not null && Directory.Exists(Path.GetDirectoryName(previousPath))
-            ? previousPath
-            : Path.Combine(BimyPaths.DefaultSaveRoot, BimyPaths.Sanitize(projectName) + ".rvt");
+        var preferred = Preferred(projectName, previousPath, BimyPaths.DefaultSaveRoot);
 
         if (!File.Exists(preferred)) return preferred;
 
@@ -78,6 +76,25 @@ internal static class TargetPath
         };
     }
 
+    /// <summary>
+    /// Where this pull wants to land before anyone is asked anything: the path
+    /// the last pull used — re-pulling a project should keep putting it where
+    /// the user filed it — unless that folder has since gone (a detached drive,
+    /// a deleted directory), in which case the default save root and the
+    /// project's own name.
+    /// </summary>
+    internal static string Preferred(string projectName, string? previousPath, string saveRoot)
+        => previousPath is not null && Directory.Exists(DirectoryOf(previousPath))
+            ? previousPath
+            : Path.Combine(saveRoot, BimyPaths.Sanitize(projectName) + ".rvt");
+
+    private static string? DirectoryOf(string path)
+    {
+        // A path the OS cannot even parse is not a path we should reuse.
+        try { return Path.GetDirectoryName(path); }
+        catch (ArgumentException) { return null; }
+    }
+
     private static string? Browse(string suggested)
     {
         var dialog = new SaveFileDialog
@@ -94,7 +111,7 @@ internal static class TargetPath
     }
 
     /// <summary>"Tower.rvt" → "Tower (2).rvt" → "Tower (3).rvt" — first one free.</summary>
-    private static string NextFreePath(string path)
+    internal static string NextFreePath(string path)
     {
         var dir = Path.GetDirectoryName(path) ?? BimyPaths.DefaultSaveRoot;
         var stem = Path.GetFileNameWithoutExtension(path);
@@ -115,7 +132,9 @@ internal static class TargetPath
         return Path.Combine(dir, $"{stem} ({Guid.NewGuid():N}){ext}");
     }
 
-    private static bool IsLocked(string path)
+    /// <summary>True when the file cannot be replaced: open in Revit, open
+    /// anywhere else, or read-only.</summary>
+    internal static bool IsLocked(string path)
     {
         try
         {

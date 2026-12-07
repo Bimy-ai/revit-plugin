@@ -17,10 +17,6 @@ internal static class WallFactory
     public static void Build(BuildContext ctx)
     {
         var doc = ctx.Doc;
-        var levelsByElevation = ctx.Levels.Values
-            .Concat(ctx.TopLevel is null ? Enumerable.Empty<Level>() : new[] { ctx.TopLevel })
-            .OrderBy(l => l.Elevation)
-            .ToList();
 
         foreach (var w in ctx.Model.Walls)
         {
@@ -64,8 +60,10 @@ internal static class WallFactory
                 // the native behaviour (edit the level, the walls follow).
                 // Anything else keeps its exact unconnected height.
                 var topElev = level.Elevation + baseOffsetFt + heightFt;
-                var top = ctx.LevelAtElevation(topElev)
-                    ?? levelsByElevation.FirstOrDefault(l => Math.Abs(l.Elevation - topElev) <= 0.0165);
+                // LevelAtElevation already searches the storey levels and the
+                // cap above them, to the same tolerance — there is nowhere else
+                // to look.
+                var top = ctx.LevelAtElevation(topElev);
                 if (top is not null && top.Id != level.Id)
                 {
                     ParamSet.TrySet(wall, BuiltInParameter.WALL_HEIGHT_TYPE, top.Id);

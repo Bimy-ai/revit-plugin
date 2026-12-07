@@ -66,7 +66,12 @@ internal static class BimyApi
         }
     }
 
-    private static BimyUser? ExtractUser(JsonElement root)
+    /// <summary>
+    /// The user out of whatever shape the auth route answered: <c>{ user: {…} }</c>
+    /// from the session flow, or a flat user document from the API-token flow.
+    /// Null when the body is neither — which the caller treats as a rejection.
+    /// </summary>
+    internal static BimyUser? ExtractUser(JsonElement root)
     {
         if (root.ValueKind != JsonValueKind.Object) return null;
 

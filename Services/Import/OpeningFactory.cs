@@ -31,9 +31,10 @@ internal static class OpeningFactory
 
                 var isPlainHole = op.Unfilled || op.Kind == "opening";
                 var symbol = isPlainHole ? null : TypeFactory.OpeningSymbolFor(ctx, op);
+                var countAs = isPlainHole ? "Openings" : op.Kind == "window" ? "Windows" : "Doors";
                 if (symbol is null)
                 {
-                    CutOpening(ctx, host, op, level, countAs: isPlainHole ? "Openings" : (op.Kind == "window" ? "Windows" : "Doors"));
+                    CutOpening(ctx, host, op, level, countAs);
                     continue;
                 }
 
@@ -41,10 +42,16 @@ internal static class OpeningFactory
                 // storey base plus the wall's own base offset carries it).
                 var baseOffset = host.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET)?.AsDouble() ?? 0;
                 var zSill = level.Elevation + baseOffset + ImportGeometry.Ft(op.SillMm);
-                var at = ImportGeometry.Pt(op.Center, zSill);
 
-                var instance = ctx.Doc.Create.NewFamilyInstance(
-                    at, symbol, host, level, StructuralType.NonStructural);
+                var instance = Place(ctx, op, host, level, symbol, zSill);
+                if (instance is null)
+                {
+                    // A door that didn't take its host floats inside the wall
+                    // and cuts nothing — worse than an honest hole, because it
+                    // looks right until you walk into it.
+                    CutOpening(ctx, host, op, level, countAs);
+                    continue;
+                }
 
                 // Windows hang off their sill-height instance parameter; doors
                 // sit on the wall base by construction.
@@ -68,6 +75,71 @@ internal static class OpeningFactory
             {
                 ctx.Warn($"Opening {op.Id}: {ex.Message}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Creates the instance and makes sure the wall really took it as its host.
+    ///
+    /// Revit will hand back a family instance that merely SITS at the point
+    /// rather than being cut into the wall — and that is what shipped: doors
+    /// and windows in exactly the right places, inside the wall, hosted by
+    /// nothing, each one needing "Pick New Host" by hand. Two things fix it:
+    /// placing the instance on the host's own location curve (the payload's
+    /// centreline point is a few millimetres off it once Revit has rounded the
+    /// wall, and half a wall thickness off it for a wall drawn on its face),
+    /// and then checking <see cref="FamilyInstance.Host"/> instead of assuming.
+    /// </summary>
+    private static FamilyInstance? Place(
+        BuildContext ctx, Models.OpeningDto op, Wall host, Level level, FamilySymbol symbol, double zSill)
+    {
+        var at = OnHostCurve(host, op, zSill);
+
+        var instance = ctx.Doc.Create.NewFamilyInstance(at, symbol, host, level, StructuralType.NonStructural);
+        if (Hosted(instance, host)) return instance;
+
+        // Host is sometimes only populated once the model has regenerated.
+        ctx.Doc.Regenerate();
+        if (Hosted(instance, host)) return instance;
+
+        // Try the overload that names the host and nothing else, so a level
+        // cannot win the instance instead.
+        try { ctx.Doc.Delete(instance.Id); } catch { /* it will be reported below */ }
+        var retry = ctx.Doc.Create.NewFamilyInstance(at, symbol, host, StructuralType.NonStructural);
+        if (Hosted(retry, host)) return retry;
+        ctx.Doc.Regenerate();
+        if (Hosted(retry, host)) return retry;
+
+        try { ctx.Doc.Delete(retry.Id); } catch { /* ditto */ }
+        ctx.Warn($"Opening {op.Id}: Revit would not host it in wall {op.HostWallId} — cut as a plain opening.");
+        return null;
+    }
+
+    private static bool Hosted(FamilyInstance? instance, Wall host)
+    {
+        try { return instance?.Host?.Id == host.Id; }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// The opening's centre, moved onto the host wall's location curve and
+    /// lifted to its sill. Projecting perpendicularly keeps the position ALONG
+    /// the wall, which is the part the payload is authoritative about.
+    /// </summary>
+    private static XYZ OnHostCurve(Wall host, Models.OpeningDto op, double zSill)
+    {
+        var wanted = ImportGeometry.Pt(op.Center, zSill);
+        if (host.Location is not LocationCurve lc) return wanted;
+        try
+        {
+            var curve = lc.Curve;
+            var inPlane = new XYZ(wanted.X, wanted.Y, curve.GetEndPoint(0).Z);
+            var hit = curve.Project(inPlane);
+            return hit is null ? wanted : new XYZ(hit.XYZPoint.X, hit.XYZPoint.Y, zSill);
+        }
+        catch
+        {
+            return wanted;
         }
     }
 

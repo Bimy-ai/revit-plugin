@@ -14,10 +14,13 @@
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <AssemblyName>BimyRevit</AssemblyName>
     <RootNamespace>BimyRevit</RootNamespace>
+    <!-- The add-in lives at the repo root, so its default **\*.cs glob would
+         otherwise swallow the unit-test project under tests\. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests\**</DefaultItemExcludes>
     <!-- Stamped into the assembly so Status & log reports the REAL build.
          Keep in step with installer\BIMy.iss's fallback AppVersion; the
          release tag still rules the Setup.exe's own version. -->
-    <Version>1.5.5</Version>
+    <Version>1.6.0</Version>
   </PropertyGroup>
 
   <!-- Developer-only unattended conversion test (Services\SelfTest.cs). Off —
@@ -75,6 +78,16 @@
     <!-- ProtectedData (DPAPI). Already shipped in the .NET 8 WindowsDesktop runtime that Revit hosts,
          so no DLL is copied to the output - the package reference exists for compile-time resolution. -->
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+
+  <!-- The unit tests (tests\BimyRevit.Tests) exercise this assembly's internal
+       services directly. Everything here is internal on purpose — the add-in
+       has no public API beyond the IExternalCommand entry points — so the test
+       assembly is named as a friend rather than widening the surface. -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>BimyRevit.Tests</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
 
   <!-- Ribbon icon. Single PNG source embedded into the DLL (read back at

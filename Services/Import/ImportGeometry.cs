@@ -6,17 +6,24 @@ namespace BimyRevit.Services.Import;
 /// Unit and geometry converters for the `bimy-revit-model/1` payload. The
 /// payload speaks integer millimetres in Revit's own plan frame (+x east,
 /// +y north, z up), so conversion is unit-only — no axis gymnastics here.
+///
+/// The arithmetic itself lives in <see cref="PlanGeometry"/>, which knows
+/// nothing about Revit and is therefore unit-tested; this file is the thin
+/// layer that turns the result into Revit objects.
 /// </summary>
 internal static class ImportGeometry
 {
     /// <summary>Sub-millimetre edges are measurement noise; Revit rejects
     /// curves shorter than its ~1/256 ft tolerance anyway.</summary>
-    public const double MinEdgeFt = 0.0035;
+    public const double MinEdgeFt = PlanGeometry.MinEdgeFt;
 
     public static double Ft(double mm) => UnitUtils.ConvertToInternalUnits(mm, UnitTypeId.Millimeters);
 
     public static XYZ Pt(double[] xyMm, double zFt = 0)
         => new(Ft(xyMm[0]), Ft(xyMm[1]), zFt);
+
+    public static XYZ Pt(PlanGeometry.PlanPoint xyMm, double zFt = 0)
+        => new(Ft(xyMm.X), Ft(xyMm.Y), zFt);
 
     /// <summary>
     /// A closed, planar CurveLoop from a payload ring at elevation
@@ -27,27 +34,15 @@ internal static class ImportGeometry
     /// </summary>
     public static CurveLoop? Loop(IReadOnlyList<double[]> ringMm, double zFt, bool counterClockwise = true)
     {
-        if (ringMm is null || ringMm.Count < 3) return null;
-
-        var pts = new List<XYZ>(ringMm.Count);
-        foreach (var p in ringMm)
-        {
-            if (p is null || p.Length < 2) continue;
-            var xyz = Pt(p, zFt);
-            if (pts.Count > 0 && pts[^1].DistanceTo(xyz) < MinEdgeFt) continue;
-            pts.Add(xyz);
-        }
-        if (pts.Count > 1 && pts[0].DistanceTo(pts[^1]) < MinEdgeFt) pts.RemoveAt(pts.Count - 1);
+        var pts = PlanGeometry.CleanRing(ringMm, counterClockwise);
         if (pts.Count < 3) return null;
-
-        if (SignedArea(pts) < 0 == counterClockwise) pts.Reverse();
 
         var loop = new CurveLoop();
         var added = 0;
         for (var i = 0; i < pts.Count; i++)
         {
-            var a = pts[i];
-            var b = pts[(i + 1) % pts.Count];
+            var a = Pt(pts[i], zFt);
+            var b = Pt(pts[(i + 1) % pts.Count], zFt);
             if (a.DistanceTo(b) < MinEdgeFt) continue;
             try
             {
@@ -100,8 +95,8 @@ internal static class ImportGeometry
 
     /// <summary>
     /// The wall's location curve: the payload's true arc when it carries one
-    /// (start → end the shorter way round the stored centre, honouring `ccw`),
-    /// else the straight line. Null when the geometry is degenerate.
+    /// (start → end the way round the stored centre that `ccw` states), else
+    /// the straight line. Null when the geometry is degenerate.
     /// </summary>
     public static Curve? WallCurve(Models.WallDto w, double zFt)
     {
@@ -110,31 +105,9 @@ internal static class ImportGeometry
         if (w.Arc is null)
             return a.DistanceTo(b) < MinEdgeFt ? null : Line.CreateBound(a, b);
 
-        var c = Pt(w.Arc.Center, zFt);
-        var r = Ft(w.Arc.RMm);
-        if (r < MinEdgeFt) return null;
-        var a0 = Math.Atan2(a.Y - c.Y, a.X - c.X);
-        var a1 = Math.Atan2(b.Y - c.Y, b.X - c.X);
-        var sweep = a1 - a0;
-        // Normalise the sweep into the direction the payload states.
-        if (w.Arc.Ccw && sweep <= 0) sweep += 2 * Math.PI;
-        if (!w.Arc.Ccw && sweep >= 0) sweep -= 2 * Math.PI;
-        if (Math.Abs(sweep) < 1e-4 || Math.Abs(sweep) > 2 * Math.PI - 1e-4) return null;
-        var mid = a0 + sweep / 2;
-        var pMid = new XYZ(c.X + r * Math.Cos(mid), c.Y + r * Math.Sin(mid), zFt);
-        try { return Arc.Create(a, b, pMid); }
+        var mid = PlanGeometry.ArcMidpoint(w.A, w.B, w.Arc.Center, w.Arc.RMm, w.Arc.Ccw);
+        if (mid is null) return null;
+        try { return Arc.Create(a, b, Pt(mid.Value, zFt)); }
         catch { return a.DistanceTo(b) < MinEdgeFt ? null : Line.CreateBound(a, b); }
-    }
-
-    public static double SignedArea(IReadOnlyList<XYZ> pts)
-    {
-        double sum = 0;
-        for (var i = 0; i < pts.Count; i++)
-        {
-            var a = pts[i];
-            var b = pts[(i + 1) % pts.Count];
-            sum += a.X * b.Y - b.X * a.Y;
-        }
-        return sum / 2;
     }
 }

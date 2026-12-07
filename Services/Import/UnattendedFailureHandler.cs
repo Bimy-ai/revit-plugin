@@ -32,13 +32,6 @@ namespace BimyRevit.Services.Import;
 /// </summary>
 internal sealed class UnattendedFailureHandler
 {
-    // A resolution that "succeeds" but leaves the same failure posted again
-    // would otherwise loop forever: ProceedWithCommit restarts failure
-    // processing from the top every time.
-    private const int ResolveAttempts = 2;
-    private const int DeleteAttempts = 2;
-    private const int MaxErrorRounds = 100;
-
     /// <summary>Resolutions that keep the element, tried before Revit's default.</summary>
     private static readonly FailureResolutionType[] GentleResolutions =
     {
@@ -47,15 +40,16 @@ internal sealed class UnattendedFailureHandler
         FailureResolutionType.SkipElements,
     };
 
-    private readonly Dictionary<string, int> _attempts = new();
-    private readonly Dictionary<string, int> _warnings = new();
-    private readonly Dictionary<(string Description, string Action), int> _errors = new();
-    private int _errorRounds;
+    // Attempt counting, escalation and the tallies behind both summaries. A
+    // resolution that "succeeds" but leaves the same failure posted again would
+    // otherwise loop forever: ProceedWithCommit restarts failure processing from
+    // the top every time. See FailurePolicy — it is unit-tested.
+    private readonly FailurePolicy _policy = new();
 
-    public int WarningsDismissed { get; private set; }
+    public int WarningsDismissed => _policy.WarningsDismissed;
 
     /// <summary>Distinct errors Revit raised (each counted once, however many rounds it took).</summary>
-    public int ErrorsSeen { get; private set; }
+    public int ErrorsSeen => _policy.ErrorsSeen;
 
     /// <summary>Set when an error could not be handled and the transaction was rolled back.</summary>
     public string? RollbackReason { get; private set; }
@@ -88,8 +82,7 @@ internal sealed class UnattendedFailureHandler
             if (severity == FailureSeverity.Warning)
             {
                 fa.DeleteWarning(msg);
-                WarningsDismissed++;
-                Bump(_warnings, text);
+                _policy.NoteWarning(text);
                 continue;
             }
             if (severity == FailureSeverity.None) continue;
@@ -100,29 +93,30 @@ internal sealed class UnattendedFailureHandler
             }
 
             var key = Key(msg);
-            var attempt = _attempts[key] = _attempts.GetValueOrDefault(key) + 1;
-            if (attempt == 1) ErrorsSeen++;
-
-            if (attempt <= ResolveAttempts && TryResolve(fa, msg, out var how))
+            var step = _policy.Next(key);
+            if (step != FailureStep.GiveUp)
             {
-                if (attempt == 1) Bump(_errors, (text, how));
-                acted = true;
-                continue;
-            }
-            if (attempt <= ResolveAttempts + DeleteAttempts && TryDelete(fa, msg))
-            {
-                Bump(_errors, (text, "removed the failing element(s)"));
-                acted = true;
-                continue;
+                if (step == FailureStep.ResolveThenDelete && TryResolve(fa, msg, out var how))
+                {
+                    _policy.NoteHandled(key, text, how);
+                    acted = true;
+                    continue;
+                }
+                if (TryDelete(fa, msg))
+                {
+                    _policy.NoteHandled(key, text, "removed the failing element(s)");
+                    acted = true;
+                    continue;
+                }
             }
 
             RollBack(e, fa, text);
             return;
         }
 
-        if (acted && ++_errorRounds > MaxErrorRounds)
+        if (acted && _policy.ExhaustedRounds())
         {
-            RollBack(e, fa, $"Revit kept raising new errors after {MaxErrorRounds} rounds of fixes");
+            RollBack(e, fa, $"Revit kept raising new errors after {FailurePolicy.MaxErrorRounds} rounds of fixes");
             return;
         }
 
@@ -199,46 +193,12 @@ internal sealed class UnattendedFailureHandler
     // ── Reporting ───────────────────────────────────────────────────────────
 
     /// <summary>One line for the log.</summary>
-    public string LogSummary()
-    {
-        if (ErrorsSeen == 0 && WarningsDismissed == 0) return "Revit raised no warnings or errors.";
-        var parts = new List<string> { $"{WarningsDismissed} warning(s) dismissed", $"{ErrorsSeen} error(s) handled" };
-        parts.AddRange(_errors
-            .OrderByDescending(kv => kv.Value)
-            .Select(kv => $"{kv.Value}× “{kv.Key.Description}” → {kv.Key.Action}"));
-        if (RollbackReason is not null) parts.Add($"ROLLED BACK on “{RollbackReason}”");
-        return string.Join("; ", parts) + ".";
-    }
+    public string LogSummary() => _policy.LogSummary(RollbackReason);
 
     /// <summary>
     /// What the user is told afterwards, or null when there is nothing to tell.
-    /// Errors are spelled out (something in the model changed because of them);
-    /// warnings are summarised by kind, most frequent first.
     /// </summary>
-    public string? UserSummary()
-    {
-        if (ErrorsSeen == 0 && WarningsDismissed == 0) return null;
-
-        var lines = new List<string>();
-        if (_errors.Count > 0)
-        {
-            lines.Add("Revit could not build some elements exactly as modelled and fixed them automatically:");
-            lines.AddRange(_errors
-                .OrderByDescending(kv => kv.Value)
-                .Select(kv => $"    {kv.Value} × {kv.Key.Description} — {kv.Key.Action}"));
-        }
-        if (_warnings.Count > 0)
-        {
-            if (lines.Count > 0) lines.Add("");
-            lines.Add($"{WarningsDismissed} warning(s) were dismissed (see Manage → Review Warnings):");
-            lines.AddRange(_warnings
-                .OrderByDescending(kv => kv.Value)
-                .Take(8)
-                .Select(kv => $"    {kv.Value} × {kv.Key}"));
-            if (_warnings.Count > 8) lines.Add($"    … and {_warnings.Count - 8} more kind(s)");
-        }
-        return string.Join("\n", lines);
-    }
+    public string? UserSummary() => _policy.UserSummary();
 
     // ── Helpers ─────────────────────────────────────────────────────────────
 
@@ -280,7 +240,4 @@ internal sealed class UnattendedFailureHandler
         var ids = msg.GetFailingElementIds().Select(id => id.Value).OrderBy(v => v);
         return msg.GetFailureDefinitionId().Guid + ":" + string.Join(",", ids);
     }
-
-    private static void Bump<TKey>(Dictionary<TKey, int> tally, TKey key) where TKey : notnull =>
-        tally[key] = tally.GetValueOrDefault(key) + 1;
 }
