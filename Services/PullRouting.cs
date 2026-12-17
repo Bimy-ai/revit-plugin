@@ -10,6 +10,11 @@ internal enum PayloadFetchRoute
     NothingToLoad,
     /// <summary>An older deployment without the native route: the IFC pull still works.</summary>
     FallBackToIfc,
+    /// <summary>
+    /// The project's model is an imported IFC. The server cannot state it as a
+    /// native payload, and says so; the model itself is one request away as IFC.
+    /// </summary>
+    ImportedModel,
     /// <summary>The token was refused.</summary>
     SessionRejected,
     /// <summary>Nothing clever to do — report the server's own message.</summary>
@@ -28,7 +33,8 @@ internal enum PayloadRoute
 ///
 /// These few branches decide whether a user's pull works at all — most of them
 /// exist because two different situations share one HTTP status (a 404 is
-/// either "this project is empty" or "this API predates the native route") —
+/// either "this project is empty" or "this API predates the native route"; a
+/// 409 is "this model is an imported IFC, pull it as IFC" or a real failure) —
 /// and inside the importer, wrapped in Revit dialogs, none of them could be
 /// tested. They are pure functions here.
 /// </summary>
@@ -41,6 +47,15 @@ internal static class PullRouting
     /// </summary>
     public const string NothingToLoadMarker = "nothing_to_load";
 
+    /// <summary>
+    /// The error code of the 409 a current API answers for a project whose
+    /// model is an imported IFC. The response's human message tells the user to
+    /// download the IFC and open it by hand — which is exactly the errand this
+    /// add-in exists to run for them, so the code is routed and the message is
+    /// never shown.
+    /// </summary>
+    public const string ImportedModelMarker = "revit_native_unavailable";
+
     public static PayloadFetchRoute ForFetchFailure(BimyFetchException ex) => ex.StatusCode switch
     {
         HttpStatusCode.NotFound =>
@@ -48,6 +63,11 @@ internal static class PullRouting
                 ? PayloadFetchRoute.NothingToLoad
                 : PayloadFetchRoute.FallBackToIfc,
         HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => PayloadFetchRoute.SessionRejected,
+        // Only the 409 that names the reason. Any other conflict is a failure
+        // this add-in knows nothing about, and guessing "try IFC" at it would
+        // turn a server-side problem into a slow, confusing second request.
+        HttpStatusCode.Conflict when ex.RawBody.Contains(ImportedModelMarker, StringComparison.OrdinalIgnoreCase)
+            => PayloadFetchRoute.ImportedModel,
         _ => PayloadFetchRoute.Fail,
     };
 

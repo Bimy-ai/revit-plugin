@@ -45,6 +45,37 @@ public class PullRoutingTests
     public void ARefusedTokenSaysSo(HttpStatusCode status)
         => Assert.Equal(PayloadFetchRoute.SessionRejected, PullRouting.ForFetchFailure(Fetch(status, "{}")));
 
+    // ── A project whose model is an imported IFC ────────────────────────────
+
+    /// <summary>The 409 production answers, verbatim (api/src/export/routes/revitModel.ts).</summary>
+    private const string ImportedModelBody =
+        """{"error":"revit_native_unavailable","reason":"imported-model","message":"This project\u2019s model is an imported IFC, and BIMy cannot build an imported model natively in Revit yet. Projects drawn in BIMy or read from a floor plan can be loaded. To take this one into Revit, download its IFC from BIMy (Project menu \u2192 Download IFC) and open that file in Revit."}""";
+
+    [Fact]
+    public void AnImportedModelIsPulledAsIfcInsteadOfBeingRefused()
+        // The regression this whole route exists for: the server's message
+        // tells the user to download the IFC and open it by hand. The add-in
+        // must do that errand itself, never show the message.
+        => Assert.Equal(PayloadFetchRoute.ImportedModel,
+            PullRouting.ForFetchFailure(Fetch(HttpStatusCode.Conflict, ImportedModelBody)));
+
+    [Fact]
+    public void TheImportedModelMarkerIsRecognisedWhateverItsCase()
+        => Assert.Equal(PayloadFetchRoute.ImportedModel,
+            PullRouting.ForFetchFailure(Fetch(HttpStatusCode.Conflict, """{"error":"REVIT_NATIVE_UNAVAILABLE"}""")));
+
+    [Theory]
+    [InlineData("""{"error":"ifc_generation_unavailable","message":"The bundled generator is missing"}""")]
+    [InlineData("{}")]
+    [InlineData("")]
+    public void AnyOtherConflictIsStillAFailure(string body)
+        => Assert.Equal(PayloadFetchRoute.Fail, PullRouting.ForFetchFailure(Fetch(HttpStatusCode.Conflict, body)));
+
+    [Fact]
+    public void TheMarkerOnAnotherStatusMeansNothing()
+        => Assert.Equal(PayloadFetchRoute.Fail,
+            PullRouting.ForFetchFailure(Fetch(HttpStatusCode.InternalServerError, ImportedModelBody)));
+
     [Theory]
     [InlineData(HttpStatusCode.InternalServerError)]
     [InlineData(HttpStatusCode.BadGateway)]

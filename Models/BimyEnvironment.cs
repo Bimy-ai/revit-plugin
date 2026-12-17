@@ -43,22 +43,25 @@ public static class BimyEnvironments
     /// <summary>
     /// The PRIMARY pull: the project's parametric `bimy-revit-model/1` JSON,
     /// generated on demand from its drawings — the plugin turns it into native
-    /// Revit elements. Imported-IFC projects answer a fallback marker and the
-    /// pull continues at <see cref="RevitIfcUrl"/>; older deployments without
-    /// this route 404, which the plugin treats the same way.
+    /// Revit elements. A project whose model is an imported IFC answers 409
+    /// <c>revit_native_unavailable</c> (older deployments: a fallback marker,
+    /// or a 404 for the route itself) and the pull continues at
+    /// <see cref="ProjectIfcUrl"/>.
     /// </summary>
     public static string RevitModelUrl(BimyEnvironment env, string projectId)
         => $"{BaseUrl(env)}/api/export/revit-model/{projectId}";
 
     /// <summary>
-    /// The IFC fallback: the faithful IFC (walls, floors, ceilings, doors,
-    /// windows, openings, spaces, materials, property sets), served on demand
-    /// for ANY project — the freshest of a published snapshot, the project's
-    /// stored model, or a server-side generation from its drawings. Run through
-    /// Revit's IFC importer when native creation doesn't apply.
+    /// The project's model as an IFC file, for ANY project: an imported model
+    /// is streamed back (the editor's own export of it while that is current,
+    /// else the file as it was uploaded), a drawn one is generated on demand.
+    /// This is BIMy's general IFC download — the route the web app's
+    /// "Download IFC" uses — so it exists on every deployment, which the
+    /// retired <c>/revit-ifc</c> publish route this add-in used to pull no
+    /// longer does. Converted by Revit's own IFC importer.
     /// </summary>
-    public static string RevitIfcUrl(BimyEnvironment env, string projectId)
-        => $"{BaseUrl(env)}/api/export/revit-ifc/{projectId}";
+    public static string ProjectIfcUrl(BimyEnvironment env, string projectId)
+        => $"{BaseUrl(env)}/api/export/ifc-building/{projectId}";
 
     /// <summary>
     /// The workspace's projects, newest first, through the generic CRUD list

@@ -37,6 +37,12 @@ internal static class PullCache
         [JsonPropertyName("etag")] public string? ETag { get; set; }
         /// <summary>Server's x-ifc-updated for that blob (ISO 8601).</summary>
         [JsonPropertyName("publishedAt")] public string? PublishedAt { get; set; }
+        /// <summary>
+        /// SHA-256 of the IFC this pull converted, when it came down the IFC
+        /// route — which sends no ETag, so the bytes themselves say whether
+        /// the model changed. Null for a natively built pull.
+        /// </summary>
+        [JsonPropertyName("contentHash")] public string? ContentHash { get; set; }
         /// <summary>Absolute path of the .rvt this machine saved the pull to.</summary>
         [JsonPropertyName("rvtPath")] public string? RvtPath { get; set; }
         [JsonPropertyName("pulledAt")] public DateTimeOffset? PulledAt { get; set; }

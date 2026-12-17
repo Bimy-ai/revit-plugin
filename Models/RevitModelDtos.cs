@@ -18,7 +18,7 @@ public sealed class RevitModel
 
     [JsonPropertyName("schema")] public string? Schema { get; set; }
     /// <summary>Set instead of everything else when the project's model is an
-    /// imported IFC — the plugin must pull <c>/revit-ifc</c> instead.</summary>
+    /// imported IFC — the plugin pulls the project's IFC (<c>/ifc-building</c>) instead.</summary>
     [JsonPropertyName("fallback")] public string? Fallback { get; set; }
 
     [JsonPropertyName("project")] public ProjectInfoDto Project { get; set; } = new();

@@ -115,6 +115,28 @@ public class JsonFetcherTests
     }
 
     [Fact]
+    public async Task FingerprintsTheBytesSoAnUnchangedIfcIsRecognisedWithoutAnETag()
+    {
+        // The IFC download sends no ETag. The same bytes twice must produce the
+        // same fingerprint, and one changed byte a different one.
+        await using var same = FakeHttpServer.Always(FakeReply.Text("ISO-10303-21;").With("x-ifc-source", "stored"));
+        await using var changed = FakeHttpServer.Always(FakeReply.Text("ISO-10303-21; "));
+
+        var first = await JsonFetcher.DownloadToFileAsync(same.Url("/api/export/ifc-building/507f"), "tok-1", NewFilePath());
+        var second = await JsonFetcher.DownloadToFileAsync(same.Url("/api/export/ifc-building/507f"), "tok-1", NewFilePath());
+        var third = await JsonFetcher.DownloadToFileAsync(changed.Url("/api/export/ifc-building/507f"), "tok-1", NewFilePath());
+
+        Assert.Equal(64, first.ContentHash!.Length);
+        Assert.Equal(first.ContentHash, second.ContentHash);
+        Assert.NotEqual(first.ContentHash, third.ContentHash);
+        Assert.Equal(
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("ISO-10303-21;"u8)).ToLowerInvariant(),
+            first.ContentHash);
+        Assert.Equal("stored", first.Source);   // which artifact answered
+        Assert.Null(third.Source);
+    }
+
+    [Fact]
     public async Task SurvivesAServerThatSaysNothingAboutTheModel()
     {
         await using var server = FakeHttpServer.Always(FakeReply.Text("data"));

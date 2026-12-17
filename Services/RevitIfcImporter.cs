@@ -5,22 +5,45 @@ using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.IFC;
 using Autodesk.Revit.UI;
 using BimyRevit.Models;
+using BimyRevit.Services.Ifc;
 using BimyRevit.Services.Import;
 using BimyRevit.UI;
 
 namespace BimyRevit.Services;
 
+/// <summary>Why a pull is going through the IFC route — for the log, and the summary's wording.</summary>
+internal enum IfcPullReason
+{
+    /// <summary>The project's model is an imported IFC: this IS its route into Revit.</summary>
+    ImportedModel,
+    /// <summary>The deployment predates the native payload route.</summary>
+    OlderApi,
+    /// <summary>The native payload arrived and could not be read.</summary>
+    UnreadablePayload,
+    /// <summary>The native build failed and the user chose IFC instead.</summary>
+    NativeBuildFailed,
+}
+
 /// <summary>
-/// The IFC pull — now the FALLBACK path. The primary pull is
-/// <see cref="RevitNativeImporter"/> (parametric payload → native Revit API
-/// creation); this pipeline serves the projects native creation cannot: models
-/// IMPORTED into BIMy as IFC (the stored bytes are the faithful artifact, and
-/// Revit's IFC importer is the honest converter), published snapshots with
-/// baked edits, and older API deployments without the native route.
+/// The IFC pull: the route into Revit for every project whose model is an
+/// IMPORTED IFC, and the fallback for the rest (an older API without the native
+/// payload, a native build that failed). The primary pull for drawn projects is
+/// <see cref="RevitNativeImporter"/>.
 ///
-/// What this file owns is everything around that conversion: conditional
-/// download, never clobbering an edited .rvt, and saying what came across —
-/// all shared with the native path through <see cref="PullUx"/>.
+/// An imported model is held by BIMy as the IFC it arrived as — there is no
+/// parametric description of it to build from — so the honest converter is
+/// Revit's own IFC importer, run with parametric intent: walls become Walls,
+/// doors and windows become wall-hosted families, spaces become Rooms, storeys
+/// become Levels, and every element keeps its GlobalId, its property sets and
+/// its materials. What Revit cannot express natively it keeps as fixed geometry
+/// in the right category rather than dropping.
+///
+/// This file owns everything around that conversion: fetching the IFC from the
+/// route that actually serves it, refusing a file that is not an IFC before
+/// Revit is asked to open it, never clobbering an edited .rvt, and — the part
+/// that matters most for a model nobody here drew — checking the finished
+/// document against the file element by element, so the summary says what
+/// arrived, as what, and what did not.
 /// </summary>
 internal static class RevitIfcImporter
 {
@@ -39,7 +62,12 @@ internal static class RevitIfcImporter
         (BuiltInCategory.OST_Windows, "Windows"),
         (BuiltInCategory.OST_Columns, "Columns"),
         (BuiltInCategory.OST_StructuralColumns, "Structural columns"),
+        (BuiltInCategory.OST_StructuralFraming, "Structural framing"),
+        (BuiltInCategory.OST_StructuralFoundation, "Structural foundations"),
         (BuiltInCategory.OST_Stairs, "Stairs"),
+        (BuiltInCategory.OST_StairsRailing, "Railings"),
+        (BuiltInCategory.OST_CurtainWallPanels, "Curtain panels"),
+        (BuiltInCategory.OST_Furniture, "Furniture"),
         (BuiltInCategory.OST_Rooms, "Rooms"),
         (BuiltInCategory.OST_MEPSpaces, "Spaces"),
         (BuiltInCategory.OST_GenericModel, "Generic models"),
@@ -50,28 +78,26 @@ internal static class RevitIfcImporter
         BimyEnvironment env,
         PickResult pick,
         string token,
-        ref string message)
+        ref string message,
+        IfcPullReason reason = IfcPullReason.ImportedModel)
     {
         var projectId = pick.ProjectId;
-        var url = BimyEnvironments.RevitIfcUrl(env, projectId);
+        var url = BimyEnvironments.ProjectIfcUrl(env, projectId);
         var cached = PullCache.Get(env, projectId);
         var hwnd = uiApp.MainWindowHandle;
-
-        // ── 1. Pull the project's IFC (conditionally) ────────────────────────
-        // The cached ETag may belong to the native payload (the primary path
-        // writes it); the IFC route then simply answers 200 with fresh bytes —
-        // a harmless full download, never a wrong 304.
         var ifcPath = Path.Combine(BimyPaths.ModelDir(projectId), "model.ifc");
+
+        // ── 1. Download the project's IFC ────────────────────────────────────
+        // Unconditionally: the IFC download sends no ETag to revalidate
+        // against. "Has it changed?" is answered below from the bytes instead.
         JsonFetcher.DownloadResult download;
         try
         {
-            Log.Info($"Pulling IFC for project {projectId} from {url}"
-                     + (cached?.ETag is null ? "" : $" (If-None-Match: {cached.ETag})"));
-
+            Log.Info($"Pulling IFC for project {projectId} from {url} ({reason}).");
             download = ProgressWindow.Run(hwnd, "Load from BIMy", "Contacting BIMy…", async progress =>
                 await JsonFetcher.DownloadToFileAsync(
                     url, token, ifcPath,
-                    ifNoneMatch: cached?.ETag,
+                    ifNoneMatch: null,
                     bytesRead: new Progress<long>(bytes =>
                         progress.Report($"Downloading the model… {PullUx.Megabytes(bytes)}")),
                     ct: default));
@@ -89,76 +115,61 @@ internal static class RevitIfcImporter
         }
         catch (Exception ex)
         {
-            Log.Error("Failed to download published IFC.", ex);
-            message = $"Could not download the model from BIMy: {ex.Message}";
+            Log.Error("Failed to download the project's IFC.", ex);
+            message = PullFailure.Describe(PullStage.Download, ex.Message);
             return Result.Failed;
         }
 
         var projectName = PullUx.ResolveProjectName(pick, download, cached, projectId);
+        Log.Info($"Downloaded {download.Bytes:N0} bytes to {ifcPath} (source: {download.Source ?? "unstated"}, sha256 {download.ContentHash}).");
 
-        // ── 2. Nothing new? Offer the copy already on this machine ───────────
-        // Re-converting an unchanged model costs a minute of Revit's time and
+        // ── 2. The same bytes as last time? Offer the copy already here ──────
+        // Re-converting an unchanged model costs minutes of Revit's time and
         // produces a second file the user then has to reconcile with the one
         // they've been working in. Ask instead of assuming.
-        if (download.NotModified)
+        if (cached?.HasLocalCopy == true
+            && !string.IsNullOrEmpty(download.ContentHash)
+            && string.Equals(cached.ContentHash, download.ContentHash, StringComparison.OrdinalIgnoreCase))
         {
-            Log.Info($"Server reports no change since the last pull of {projectId}.");
-            if (cached?.HasLocalCopy == true)
-            {
-                var choice = PullUx.AskUpToDate(projectName, cached.RvtPath!, pick.Mode);
-                if (choice == PullUx.UpToDateChoice.Cancel) return Result.Cancelled;
-                if (choice == PullUx.UpToDateChoice.UseLocal)
-                    return PullUx.Deliver(uiApp, cached.RvtPath!, projectName, pick.Mode, counts: null, republished: false, ref message);
-                // Re-import: fall through, but the conditional request wrote
-                // nothing — re-fetch unconditionally so there IS an IFC on disk.
-                try
-                {
-                    download = ProgressWindow.Run(hwnd, "Load from BIMy", "Re-downloading the model…", async progress =>
-                        await JsonFetcher.DownloadToFileAsync(
-                            url, token, ifcPath,
-                            ifNoneMatch: null,
-                            bytesRead: new Progress<long>(bytes =>
-                                progress.Report($"Re-downloading the model… {PullUx.Megabytes(bytes)}")),
-                            ct: default));
-                }
-                catch (Exception ex)
-                {
-                    Log.Error("Re-download after 304 failed.", ex);
-                    message = $"Could not re-download the model from BIMy: {ex.Message}";
-                    return Result.Failed;
-                }
-            }
-            else if (!File.Exists(ifcPath))
-            {
-                // Cache claims we have it, disk disagrees. Drop the ETag and
-                // start clean rather than importing a file that isn't there.
-                Log.Warn("Cache had an ETag but neither the .rvt nor the .ifc is on disk — pulling again unconditionally.");
-                try
-                {
-                    download = ProgressWindow.Run(hwnd, "Load from BIMy", "Downloading the model…", async progress =>
-                        await JsonFetcher.DownloadToFileAsync(
-                            url, token, ifcPath, ifNoneMatch: null,
-                            bytesRead: new Progress<long>(bytes =>
-                                progress.Report($"Downloading the model… {PullUx.Megabytes(bytes)}")),
-                            ct: default));
-                }
-                catch (Exception ex)
-                {
-                    Log.Error("Unconditional re-download failed.", ex);
-                    message = $"Could not download the model from BIMy: {ex.Message}";
-                    return Result.Failed;
-                }
-            }
+            Log.Info($"The IFC is byte-identical to the last pull of {projectId}.");
+            var choice = PullUx.AskUpToDate(projectName, cached.RvtPath!, pick.Mode);
+            if (choice == PullUx.UpToDateChoice.Cancel) return Result.Cancelled;
+            if (choice == PullUx.UpToDateChoice.UseLocal)
+                return PullUx.Deliver(uiApp, cached.RvtPath!, projectName, pick.Mode, counts: null, republished: false, ref message);
         }
 
-        Log.Info(download.NotModified
-            ? $"Converting the IFC already on disk: {ifcPath}."
-            : $"Downloaded {download.Bytes:N0} bytes to {ifcPath}.");
+        // ── 3. Read the file before Revit does ───────────────────────────────
+        // An error page, an archive or a header with no model would otherwise
+        // reach Revit's importer, and the user would be shown whatever that
+        // makes of it. This also records what the file DECLARES, which is what
+        // the finished model is audited against.
+        IfcFileFacts facts;
+        try
+        {
+            facts = ProgressWindow.Run(hwnd, "Load from BIMy", "Reading the IFC file…",
+                _ => Task.Run(() => IfcInspector.Inspect(ifcPath)));
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Could not read the downloaded IFC.", ex);
+            message = PullFailure.Describe(PullStage.Read, ex.Message);
+            return Result.Failed;
+        }
 
-        // ── 3. Choose where the Revit file lands, BEFORE converting ──────────
-        // Asking after a minute of import would mean throwing that minute away
-        // if the user cancels — and silently reusing the previous path would
-        // overwrite work they did in Revit since the last pull.
+        Log.Info($"IFC: {facts.Describe()}; {facts.EntityCount:N0} entities, {facts.Elements.Count:N0} elements, "
+                 + $"{facts.Spaces.Count:N0} spaces, {facts.Count("IFCOPENINGELEMENT", "IFCOPENINGSTANDARDCASE"):N0} openings.");
+        foreach (var warning in facts.Warnings) Log.Warn("IFC: " + warning);
+        if (facts.Blocker is { } blocker)
+        {
+            Log.Error("The downloaded IFC cannot be imported: " + blocker);
+            message = PullFailure.Describe(PullStage.Read, blocker);
+            return Result.Failed;
+        }
+
+        // ── 4. Choose where the Revit file lands, BEFORE converting ──────────
+        // Asking after minutes of import would mean throwing them away if the
+        // user cancels — and silently reusing the previous path would overwrite
+        // work they did in Revit since the last pull.
         var target = TargetPath.Resolve(projectName, cached?.RvtPath);
         if (target is null)
         {
@@ -166,34 +177,79 @@ internal static class RevitIfcImporter
             return Result.Cancelled;
         }
 
-        // ── 4. Convert with Revit's native IFC importer ──────────────────────
+        // ── 5. Convert with Revit's IFC importer, then audit the result ──────
         Conversion converted;
         try
         {
-            converted = ConvertToRevit(uiApp.Application, ifcPath, target);
+            converted = ConvertToRevit(uiApp.Application, ifcPath, target, facts);
+        }
+        catch (PullStageException ex)
+        {
+            Log.Error($"IFC pull failed at the {ex.Stage} step.", ex);
+            message = PullFailure.Describe(ex.Stage, ex.Message, ifcPath);
+            return Result.Failed;
         }
         catch (Exception ex)
         {
             Log.Error("IFC import failed.", ex);
-            message = $"Revit could not open the BIMy model: {ex.Message}";
+            message = PullFailure.Describe(PullStage.Convert, ex.Message, ifcPath);
             return Result.Failed;
         }
+
+        var report = new IfcImportReport(facts, converted.Arrival);
+        var reportPath = WriteReport(projectId, projectName, download, facts, report, converted);
 
         PullCache.Save(env, new PullCache.PullRecord
         {
             ProjectId = projectId,
             Name = projectName,
-            ETag = download.ETag ?? cached?.ETag,
+            // No ETag: this route has none, and the native route's would be
+            // stale by the time it mattered.
+            ETag = null,
+            ContentHash = download.ContentHash,
             PublishedAt = download.PublishedAt ?? cached?.PublishedAt,
             RvtPath = target,
         });
 
+        var detail = report.Detail(converted.Detail)
+                     + IfcImportReport.SourceNote(download.Source)
+                     + (reportPath is null ? "" : "\n\nFull import report:\n" + reportPath);
         return PullUx.Deliver(uiApp, target, projectName, pick.Mode, converted.Counts, republished: true, ref message,
-            detail: converted.Detail);
+            detail: detail, note: report.Headline());
+    }
+
+    /// <summary>
+    /// The whole reckoning as a text file beside the downloaded IFC — every
+    /// type, every element that did not arrive — and the same in the log.
+    /// Best-effort: a report that cannot be written must not fail a pull that worked.
+    /// </summary>
+    private static string? WriteReport(
+        string projectId, string projectName, JsonFetcher.DownloadResult download,
+        IfcFileFacts facts, IfcImportReport report, Conversion converted)
+    {
+        var text = $"BIMy → Revit import report\n"
+                   + $"Project: {projectName} ({projectId})\n"
+                   + $"When: {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}\n"
+                   + $"IFC: {download.Bytes:N0} bytes, source {download.Source ?? "unstated"}, sha256 {download.ContentHash}\n"
+                   + $"Entities in the file: {facts.EntityCount:N0}\n"
+                   + "Revit model: " + string.Join(", ", converted.Counts.Select(kv => $"{kv.Value:N0} {kv.Key.ToLowerInvariant()}")) + "\n\n"
+                   + report.Full(converted.Detail) + "\n";
+        Log.Info("IFC import report:\n" + text);
+        try
+        {
+            var path = Path.Combine(BimyPaths.ModelDir(projectId), "import-report.txt");
+            File.WriteAllText(path, text.Replace("\n", Environment.NewLine));
+            return path;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Could not write the import report: {ex.Message}");
+            return null;
+        }
     }
 
     /// <summary>What a conversion produced: element counts, and what Revit had to be talked out of.</summary>
-    internal sealed record Conversion(Dictionary<string, int> Counts, string? Detail);
+    internal sealed record Conversion(Dictionary<string, int> Counts, string? Detail, IfcArrival Arrival);
 
     /// <summary>
     /// Runs the IFC through Revit's importer and saves the result as a native
@@ -209,23 +265,45 @@ internal static class RevitIfcImporter
     /// joined Wall").
     /// </summary>
     internal static Conversion ConvertToRevit(
-        Autodesk.Revit.ApplicationServices.Application app, string ifcPath, string rvtPath)
+        Autodesk.Revit.ApplicationServices.Application app, string ifcPath, string rvtPath,
+        IfcFileFacts facts, Action<Document>? examine = null)
     {
         Document? ifcDoc = null;
         try
         {
             ifcDoc = OpenUnattended(app, ifcPath, out var detail);
+
+            // Slabs the importer left as one-off families become real floors
+            // where they are plain plates. Never fatal: a slab that cannot be
+            // rebuilt stays exactly what the importer made.
+            try { FloorNativizer.Run(ifcDoc); }
+            catch (Exception ex) { Log.Warn($"Floor rebuild skipped: {ex.Message}"); }
+
             var counts = CountElements(ifcDoc);
+            // Read while the document is still open: which GlobalIds arrived,
+            // and as what. The report is built from this, not from the totals.
+            var declared = facts.Elements.Concat(facts.Spaces).Select(e => e.GlobalId).ToHashSet(StringComparer.Ordinal);
+            var arrival = IfcImportAudit.Read(ifcDoc, declared);
+            examine?.Invoke(ifcDoc);
 
             // OpenIFCDocument yields a DB document that is NOT the active one;
             // saving it and re-opening the .rvt through the UI is the reliable
             // way to surface it, and leaves the user a real project file rather
             // than an unsaved in-memory conversion.
             var clock = Stopwatch.StartNew();
-            Directory.CreateDirectory(Path.GetDirectoryName(rvtPath)!);
-            ifcDoc.SaveAs(rvtPath, new SaveAsOptions { OverwriteExistingFile = true });
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(rvtPath)!);
+                ifcDoc.SaveAs(rvtPath, new SaveAsOptions { OverwriteExistingFile = true });
+            }
+            catch (Exception ex)
+            {
+                // A different failure from a conversion that did not work, with
+                // a different remedy — the model exists, the disk refused it.
+                throw new PullStageException(PullStage.Save, ex.Message, ex);
+            }
             Log.Info($"Saved converted model to {rvtPath} in {clock.Elapsed.TotalSeconds:0}s.");
-            return new Conversion(counts, detail);
+            return new Conversion(counts, detail, arrival);
         }
         finally
         {

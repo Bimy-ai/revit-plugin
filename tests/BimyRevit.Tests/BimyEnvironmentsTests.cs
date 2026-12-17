@@ -45,8 +45,10 @@ public class BimyEnvironmentsTests
         Assert.Equal("https://bimy.app/api/auth", BimyEnvironments.AuthUrl(BimyEnvironment.Production));
         Assert.Equal($"https://bimy.app/api/export/revit-model/{id}",
             BimyEnvironments.RevitModelUrl(BimyEnvironment.Production, id));
-        Assert.Equal($"https://sandbox.bimy.dev/api/export/revit-ifc/{id}",
-            BimyEnvironments.RevitIfcUrl(BimyEnvironment.Sandbox, id));
+        // BIMy's general IFC download — the route that serves an imported
+        // model. `/revit-ifc`, which this used to be, no longer exists.
+        Assert.Equal($"https://sandbox.bimy.dev/api/export/ifc-building/{id}",
+            BimyEnvironments.ProjectIfcUrl(BimyEnvironment.Sandbox, id));
         Assert.Equal("https://staging.bimy.dev/api/data?model=Project&sort=-_id&limit=200",
             BimyEnvironments.ProjectsUrl(BimyEnvironment.Staging));
         Assert.Equal($"https://demo.bimy.app/projects/{id}",

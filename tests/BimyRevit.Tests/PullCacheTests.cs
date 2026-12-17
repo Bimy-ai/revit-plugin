@@ -45,6 +45,31 @@ public class PullCacheTests : IDisposable
     }
 
     [Fact]
+    public void RemembersTheFingerprintOfAnIfcPull()
+    {
+        // An imported model comes down a route with no ETag; the fingerprint
+        // of its bytes is what says "unchanged" next time.
+        var record = Record(etag: null, rvt: @"C:\Models\Tower.rvt");
+        record.ContentHash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        PullCache.Save(BimyEnvironment.Production, record);
+
+        var saved = PullCache.Get(BimyEnvironment.Production, Id)!;
+        Assert.Equal(record.ContentHash, saved.ContentHash);
+        Assert.Null(saved.ETag);
+    }
+
+    [Fact]
+    public void ARecordFromBeforeFingerprintsStillReads()
+    {
+        File.WriteAllText(BimyPaths.PullCacheFile,
+            """{"lastProjectId":{},"pulls":{"production:507f1f77bcf86cd799439011":{"projectId":"507f1f77bcf86cd799439011","name":"Old","etag":"\"genm-1\""}}}""");
+
+        var saved = PullCache.Get(BimyEnvironment.Production, Id)!;
+        Assert.Equal("Old", saved.Name);
+        Assert.Null(saved.ContentHash);
+    }
+
+    [Fact]
     public void KnowsNothingAboutAProjectItHasNeverPulled()
         => Assert.Null(PullCache.Get(BimyEnvironment.Production, Id));
 

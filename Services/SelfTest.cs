@@ -5,6 +5,7 @@ using System.Text;
 using Autodesk.Revit.ApplicationServices;
 using Autodesk.Revit.DB;
 using BimyRevit.Models;
+using BimyRevit.Services.Ifc;
 using BimyRevit.Services.Import;
 
 namespace BimyRevit.Services;
@@ -40,6 +41,8 @@ internal static class SelfTest
         var payload = Variable("BIMY_SELFTEST_MODEL");
         var rvt = Variable("BIMY_SELFTEST_RVT");
         if (rvt is null || (ifc is null && payload is null)) return;
+        // A failed earlier run must not read as this run's result.
+        try { File.Delete(rvt + ".selftest.txt"); } catch { /* best effort */ }
 
         Log.Info($"SELF-TEST armed: {payload ?? ifc} → {rvt}");
         application.ControlledApplication.ApplicationInitialized += (sender, _) =>
@@ -102,13 +105,19 @@ internal static class SelfTest
         var clock = Stopwatch.StartNew();
         try
         {
-            var converted = RevitIfcImporter.ConvertToRevit(app, ifc, rvt);
+            var facts = IfcInspector.Inspect(ifc);
+            if (facts.Blocker is { } blocker) throw new InvalidOperationException("Inspection refused the file: " + blocker);
+
+            var classes = new StringBuilder();
+            var converted = RevitIfcImporter.ConvertToRevit(app, ifc, rvt, facts, doc => { DescribeClasses(doc, classes); DescribeGuids(doc, facts, classes); });
+            var audit = new IfcImportReport(facts, converted.Arrival);
             File.WriteAllText(report,
                 "PASS\n"
                 + $"elapsed: {clock.Elapsed.TotalSeconds:0}s\n"
                 + $"rvt bytes: {new FileInfo(rvt).Length}\n"
                 + "counts: " + string.Join(", ", converted.Counts.Select(kv => $"{kv.Value} {kv.Key}")) + "\n\n"
-                + (converted.Detail ?? "(no failures raised)") + "\n");
+                + audit.Full(converted.Detail) + "\n\n"
+                + "== what Revit made (category / class)\n" + classes + "\n");
             Log.Info($"SELF-TEST PASS in {clock.Elapsed.TotalSeconds:0}s.");
         }
         catch (Exception ex)
@@ -118,6 +127,71 @@ internal static class SelfTest
         }
 
         Leave();
+    }
+
+    /// <summary>
+    /// Every model element by Revit category and API class — the plain answer
+    /// to "is that a Wall, or a DirectShape in the Walls category?".
+    /// </summary>
+    private static void DescribeClasses(Document doc, StringBuilder sb)
+    {
+        var groups = new FilteredElementCollector(doc)
+            .WhereElementIsNotElementType()
+            .Where(e => e.Category is not null && e.Category.CategoryType == CategoryType.Model)
+            .GroupBy(e => (Category: e.Category.Name, Class: e.GetType().Name))
+            .OrderBy(g => g.Key.Category).ThenBy(g => g.Key.Class);
+        foreach (var g in groups)
+        {
+            var withGuid = g.Count(e => !string.IsNullOrEmpty(e.get_Parameter(BuiltInParameter.IFC_GUID)?.AsString()));
+            sb.AppendLine($"  {g.Key.Category,-28} {g.Key.Class,-18} {g.Count(),6}   ({withGuid} with IfcGUID)");
+        }
+        var hosted = new FilteredElementCollector(doc).OfClass(typeof(FamilyInstance)).Cast<FamilyInstance>()
+            .Where(i => i.Category is not null && (i.Category.BuiltInCategory is BuiltInCategory.OST_Doors or BuiltInCategory.OST_Windows))
+            .ToList();
+        sb.AppendLine($"  doors/windows as family instances: {hosted.Count}, hosted by a wall: {hosted.Count(i => i.Host is Wall)}");
+        var sample = new FilteredElementCollector(doc).WhereElementIsNotElementType()
+            .FirstOrDefault(e => e.Category?.BuiltInCategory == BuiltInCategory.OST_Walls);
+        if (sample is not null)
+        {
+            sb.AppendLine($"  sample wall parameters ({sample.GetType().Name}):");
+            foreach (Parameter p in sample.Parameters)
+            {
+                var name = p.Definition?.Name ?? "";
+                if (name.StartsWith("Ifc", StringComparison.OrdinalIgnoreCase) || name.Contains("Pset", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains('.') || name.Contains("Material", StringComparison.OrdinalIgnoreCase))
+                    sb.AppendLine($"    {name} = {p.AsValueString() ?? p.AsString()}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// How Revit's IfcGUID values relate to the file's GlobalIds — the audit
+    /// rests on that relation, so the self-test states it instead of assuming.
+    /// </summary>
+    private static void DescribeGuids(Document doc, IfcFileFacts facts, StringBuilder sb)
+    {
+        var declared = facts.Elements.Concat(facts.Spaces).Select(e => e.GlobalId).ToHashSet(StringComparer.Ordinal);
+        var model = new FilteredElementCollector(doc).WhereElementIsNotElementType()
+            .Where(e => e.Category is not null && e.Category.CategoryType == CategoryType.Model
+                        && e.Category.BuiltInCategory != BuiltInCategory.OST_Materials)
+            .Select(e => (Element: e, Guid: e.get_Parameter(BuiltInParameter.IFC_GUID)?.AsString() ?? ""))
+            .Where(x => x.Guid.Length > 0)
+            .ToList();
+        var distinct = model.Select(x => x.Guid).Distinct().Count();
+        var strangers = model.Where(x => !declared.Contains(x.Guid)).ToList();
+        sb.AppendLine($"\n== GlobalIds\n  model elements with IfcGUID: {model.Count}, distinct: {distinct}, not among the file's elements: {strangers.Count}");
+        var physical = strangers.Where(x => x.Element is FamilyInstance or HostObject or DirectShape).ToList();
+        sb.AppendLine($"  of those, physical elements (copies that lost their GlobalId): {physical.Count}");
+        foreach (var x in physical.Take(3).Concat(model.Where(m => declared.Contains(m.Guid) && m.Element is Floor).Take(1)))
+        {
+            sb.AppendLine($"    {(declared.Contains(x.Guid) ? "MATCHED " : "STRANGER")} {x.Guid}  {x.Element.Category?.Name} / {x.Element.GetType().Name} “{x.Element.Name}”");
+            foreach (Parameter p in x.Element.Parameters)
+            {
+                var name = p.Definition?.Name ?? "";
+                if (name.StartsWith("Ifc", StringComparison.OrdinalIgnoreCase) || name.Contains('.') || name is "Mark" or "Comments")
+                    sb.AppendLine($"        {name} = {p.AsValueString() ?? p.AsString()}  (hasValue {p.HasValue})");
+            }
+        }
     }
 
     // Nothing is open and nothing is unsaved: leave without the shutdown

@@ -5,7 +5,7 @@
 [![license](https://img.shields.io/github/license/Bimy-ai/revit-plugin)](LICENSE)
 [![Revit 2022–2030](https://img.shields.io/badge/Revit-2022%E2%80%932030-005f9e)](#requirements)
 
-A Revit 2022–2030 add-in that pulls a building you designed in [BIMy](https://bimy.app) into Revit as a **native, editable Revit model** — built with the real Revit API: `Wall.Create` on the line you drew (location line included), hosted door and window family instances, floor and ceiling sketches, footprint roofs with their pitch, rooms, grids, layered compound types and materials. Projects that were *imported* into BIMy as IFC still arrive through Revit's IFC importer — the faithful path for them — automatically.
+A Revit 2022–2030 add-in that pulls a building you designed in [BIMy](https://bimy.app) into Revit as a **native, editable Revit model** — built with the real Revit API: `Wall.Create` on the line you drew (location line included), hosted door and window family instances, floor and ceiling sketches, footprint roofs with their pitch, rooms, grids, layered compound types and materials. Projects that were *imported* into BIMy as IFC load the same way, from the same button: the add-in pulls the model as IFC and converts it with Revit's own importer — walls, hosted doors and windows, columns, beams, rooms and levels as real Revit elements, GlobalIds and property sets kept — then checks the result against the file, element by element.
 
 It adds a **BIMy** panel to the **Add-Ins** ribbon tab:
 
@@ -58,6 +58,7 @@ To uninstall: **Start → BIMy for Revit → Uninstall**, or Add/Remove Programs
 - [The round trip](#the-round-trip)
 - [Commands](#commands)
 - [Pulling a model](#pulling-a-model)
+- [Imported IFC models](#imported-ifc-models)
 - [Project layout](#project-layout)
 - [API contract](#api-contract)
 - [Building and installing](#building-and-installing)
@@ -99,11 +100,19 @@ not recognise lands in an `unhandled` list the tests refuse — and the summary
 reports. See [docs/native-import-plan.md](docs/native-import-plan.md) for the
 full design.
 
-For a model **imported into BIMy as IFC** (and for older API deployments), the
-previous pipeline still runs unchanged: the stored IFC — the faithful artifact
-— goes through Revit's native IFC importer. The server tells the add-in which
-path applies; a native-build failure also offers the IFC route, so no project
-that pulled before can stop pulling.
+### Models imported into BIMy as IFC
+
+A model that was **imported** into BIMy has no parametric description to build
+from — BIMy holds it as the IFC it arrived as — so the payload route answers
+`409 revit_native_unavailable` for it. The add-in treats that as a route, not
+an error: it pulls the project's IFC (`GET /api/export/ifc-building/:id`, the
+same download the web app offers) and converts it with **Revit's own IFC
+importer, parametric intent**. Nobody has to download a file and open it by
+hand. See [Imported IFC models](#imported-ifc-models) for what arrives as what.
+
+The same route catches an older API deployment without the payload route, and
+a native build that failed — so no project that opens in BIMy is refused here
+because of how its model came to be.
 
 What this add-in owns besides the build is everything *around* a pull, which is
 where pulls actually go wrong in practice:
@@ -121,23 +130,23 @@ where pulls actually go wrong in practice:
 ```
    BIMy web app                    BIMy API                        Revit
  ┌──────────────┐          ┌─────────────────────────┐      ┌───────────────────────┐
- │ draw / import│   save   │ /api/export/            │ JSON │ Load from BIMy        │
- │ the building ├─────────►│   revit-model/:project ─┼─────►│  ├ Wall.Create, doors,│
- │              │          │   (drawn → parametric   │      │  │ floors, roofs,     │
- │ (optional:   │          │    payload; imported →  │      │  │ rooms, types, mats │
- │  Export to   │  PUT     │    "fallback" marker)   │      │  ├ SaveAs .rvt        │
- │  Revit)      │  IFC4    │ /api/export/            │ IFC  │  └ open or link       │
- └──────────────┘          │   revit-ifc/:project ───┼─────►│ (fallback: Revit's    │
-                           │   snapshot|stored|gen'd │      │  IFC importer)        │
-                           └─────────────────────────┘      └───────────────────────┘
+ │ draw / scan /│   save   │ /api/export/            │ JSON │ Load from BIMy        │
+ │ import the   ├─────────►│   revit-model/:project ─┼─────►│  ├ Wall.Create, doors,│
+ │ building     │          │   (drawn → parametric   │      │  │ floors, roofs,     │
+ │              │          │    payload; imported →  │      │  │ rooms, types, mats │
+ │              │          │    409, "pull the IFC") │      │  ├ SaveAs .rvt        │
+ │              │          │ /api/export/            │ IFC  │  └ open or link       │
+ └──────────────┘          │   ifc-building/:project ┼─────►│ (imported models:     │
+                           │   the imported model    │      │  Revit's IFC importer │
+                           └─────────────────────────┘      │  + element audit)     │
+                                                            └───────────────────────┘
 ```
 
 1. In BIMy: just design the building. Nothing needs to be published first.
 2. In Revit: **Load from BIMy**, pick the project. The add-in `GET`s the
    parametric payload and **builds the model with the Revit API** — or, for a
-   project whose model is an imported IFC, follows the server's fallback marker
-   through Revit's IFC importer exactly as before. Either way the result is
-   saved as a native `.rvt`.
+   project whose model is an imported IFC, pulls that IFC and converts it with
+   Revit's IFC importer. Either way the result is saved as a native `.rvt`.
 
 Any project is pullable by its id and a token — no export step, no ceremony.
 Editing in BIMy and re-pulling in Revit is the update path. The pull is
@@ -200,6 +209,7 @@ What happens then:
 | --- | --- |
 | Model changed since your last pull | Downloads it (with a progress window), converts, asks where to save if a file is already there. |
 | Nothing has changed since your last pull | Offers to open the copy you already have, or re-import from scratch. |
+| The project's model is an imported IFC | Pulls the IFC, converts it with Revit's importer, and reports element by element what arrived (see [Imported IFC models](#imported-ifc-models)). |
 | Project has nothing to load (nothing drawn or imported yet) | Explains that, with a link that opens the project in BIMy. |
 | You already have a `.rvt` for this project | Asks: replace it, save alongside it as `Name (2).rvt`, or choose a location. |
 | That `.rvt` is open in Revit right now | Doesn't try to replace it — saves alongside and says so. |
@@ -209,6 +219,97 @@ Models are saved to `Documents\BIMy Models\` by default, and re-pulls reuse
 whatever location you picked last for that project.
 
 ---
+
+## Imported IFC models
+
+A project whose model was **imported into BIMy as an IFC file** loads from the
+same button as one drawn there. Nothing to download, nothing to open by hand.
+
+BIMy holds such a model as the IFC it arrived as, so the add-in pulls that file
+and converts it with Revit's own IFC importer (parametric intent), then checks
+the finished model against the file.
+
+**What arrives as what** (measured on IFC2x3, IFC4 and IFC4.3 files in Revit 2027):
+
+| In the IFC | In Revit |
+| --- | --- |
+| Walls | `Wall` elements. A wall whose body is a free-form solid arrives as a family in the Walls category. |
+| Doors, windows | Family instances **hosted by their wall**, which is cut for them. |
+| Columns | Family instances in Columns / Structural Columns. |
+| Beams, members | Family instances in Structural Framing. |
+| Slabs | Real `Floor` elements, with a type of the slab's thickness and material, when the slab is a flat plate — the add-in rebuilds those from the family Revit's importer makes. Sloped or stepped slabs stay **as families**; foundation slabs arrive in Structural Foundations. |
+| Roofs | Roofs, **as families**. |
+| Spaces | `Room` elements, with room-separation lines where walls don't enclose them. |
+| Storeys | Levels, at their elevations. |
+| Proxies, IFC4.3 infrastructure elements | Generic Models. |
+| GlobalId | The element's `IfcGUID` parameter. |
+| Property sets, quantities, predefined type | Instance parameters (`Pset_WallCommon.IsExternal`, …). |
+| Materials | Revit materials, assigned. |
+| Units, georeferencing | Converted by Revit; the survey point follows the file's map conversion. |
+
+"As families" means the element is in the right category, schedules, tags and
+keeps its properties, and is edited in the family editor rather than by its
+sketch — Revit's importer does this for shapes it cannot express as a system
+floor or roof (flat slabs are the exception: the add-in rebuilds them as real
+floors and keeps the family only if the rebuilt floor is not the same body). The summary says how many elements arrived each way; it never
+calls them all "native".
+
+**The import summary.** Every IFC pull ends with a reckoning of the file
+against the model, matched element by element on GlobalId:
+
+```
+82 of 82 IFC elements are in the Revit model — 79 native, 3 as families.
+
+Source file: IFC4, metres, 2 storeys, georeferenced.
+
+By IFC type (in Revit / in the file):
+  IfcWall                        34 / 34     native
+  IfcDoor                        16 / 16     native
+  IfcColumn                      15 / 15     native
+  IfcWindow                      13 / 13     native
+  IfcRoof                         3 / 3      as families
+  IfcSlab                         1 / 1      native
+
+Spaces: 13 / 13 arrived as rooms or spaces.
+Storeys: 2 in the file, 2 level(s) in Revit.
+```
+
+It separates the four reasons an element can be missing from that match, because
+they are not the same news:
+
+- **Not converted** — the geometry is in the file and Revit could not build it.
+  Named individually. This is the only real loss.
+- **Without their GlobalId** — Revit builds a shape that is placed many times
+  (a window type, a railway sleeper) as copies of the first, and a copy does not
+  keep the GlobalId it stands for. The element is in the model; it just cannot
+  be matched to the file by id.
+- **No geometry in the file** — the IFC declares the element and gives it no
+  shape. Nothing any importer could show.
+- **Arrived as their parts** — an assembly (a roof made of slabs, a stair of
+  flights) whose parts are counted on their own lines.
+
+The full version — every type, every element — is written next to the download
+as `%LOCALAPPDATA%\BIMy\models\<projectId>\import-report.txt`, and to the log.
+
+**Before Revit is asked.** The file is read first: something that is not an IFC
+(an error page, an archive), a header with no model, or a file that names no
+schema is refused with that reason instead of a Revit error. A file that is cut
+off, or in a schema this add-in doesn't know, is imported with a warning.
+
+**When it fails**, the message says which step failed — download, read,
+convert or save — because each has a different remedy.
+
+**Limits worth knowing:**
+
+- The IFC BIMy serves for an imported model is the editor's own export of it
+  while that is current, and otherwise **the file as it was uploaded** — edits
+  made to the model in BIMy's editor since then are not in it. The summary
+  says which one you got.
+- IFC4 and IFC4.3 are converted by Revit's importer, which Autodesk describes
+  as partial for those schemas. Building elements come across; IFC4.3
+  alignment and positioning entities do not become Revit elements.
+- A re-pull converts the file again whenever its bytes changed; an unchanged
+  file offers the copy you already have.
 
 ## Project layout
 
@@ -242,7 +343,13 @@ revit-plugin/
 │
 ├── Services/
 │   ├── RevitNativeImporter.cs   # THE pull: payload → native build → open/link
-│   ├── RevitIfcImporter.cs      # the IFC fallback (imported models, old APIs)
+│   ├── RevitIfcImporter.cs      # the IFC pull: imported models (and old APIs)
+│   ├── Ifc/
+│   │   ├── IfcInspector.cs          # reads an IFC before Revit does (Revit-free)
+│   │   ├── IfcImportReport.cs       # file vs. Revit, element by element (Revit-free)
+│   │   ├── IfcImportAudit.cs        # which GlobalIds arrived, and as what
+│   │   └── FloorNativizer.cs        # imported slab families → real Revit floors
+│   ├── PullStage.cs             # download / read / convert / save failures
 │   ├── PullUx.cs                # dialogs + open/link delivery both paths share
 │   ├── PullRouting.cs           # native / IFC / nothing-to-load decisions
 │   ├── PullSummary.cs           # declared-vs-built, and what was lost
@@ -302,8 +409,8 @@ Everything the add-in calls, all with `Authorization: Bearer <token>`:
 | --- | --- | --- |
 | `GET /api/auth` | Verify the token, identify the account. | Yes |
 | `GET /api/data?model=Project&sort=-_id&limit=200` | Fill the project picker. | No — falls back to the paste field |
-| `GET /api/export/revit-model/:projectId` | The parametric `bimy-revit-model/1` JSON for native creation; answers `{"fallback":"revit-ifc"}` for imported-IFC projects. | No — a 404 (older API) falls back to the IFC call |
-| `GET /api/export/revit-ifc/:projectId` | The project's IFC (STEP bytes), served on demand — the fallback path. | Yes |
+| `GET /api/export/revit-model/:projectId` | The parametric `bimy-revit-model/1` JSON for native creation. Answers `409 revit_native_unavailable` for a project whose model is an imported IFC (older deployments: `{"fallback":"revit-ifc"}`). | No — a 409, or a 404 from an older API, continues at the IFC call |
+| `GET /api/export/ifc-building/:projectId` | The project's model as IFC (STEP bytes) — BIMy's general IFC download. For an imported model: the editor's own export of it while that is current (`x-ifc-source: published`), else the file as uploaded (`stored`). | Yes |
 
 The pull's response headers:
 
@@ -312,6 +419,11 @@ The pull's response headers:
 | `ETag` | Stored per project; replayed as `If-None-Match` so an unchanged model answers `304`. |
 | `x-ifc-name` | Suggested file name — becomes the `.rvt` name when the picker didn't supply one. |
 | `x-ifc-updated` | When the model was published. |
+| `x-ifc-source` | On the IFC call: which artifact answered (`stored`, `published`, `generated`). Shown in the import summary, because the two imported-model artifacts are not the same building once it has been edited in BIMy. |
+
+The IFC call sends no `ETag`, so "has it changed?" is answered from the bytes:
+the add-in fingerprints the download (SHA-256) and offers the copy you already
+have when it matches the last pull.
 
 A `404` on the pull means the project has nothing to load yet (nothing drawn or
 imported), or the id doesn't resolve for this token — a normal state, not an
@@ -387,13 +499,16 @@ failing test stops the run before an installer is packaged.
 A Revit add-in can't be tested end to end outside Revit: `RevitAPI.dll` is a
 reference assembly over a host process, so anything that constructs a `Wall` or
 touches a `Document` only works inside Revit (that is what
-[the self-test below](#testing-the-ifc-fallback-unattended) is for). What *can*
+[the self-test below](#testing-the-ifc-import-unattended) is for). What *can*
 be tested is everything that decides what happens — and that is where the bugs
 have actually been:
 
 | Covered | Why it earns a test |
 | --- | --- |
-| `PullRouting` | Which pull a project gets. A 404 means "nothing drawn yet" **or** "this API predates the native route"; getting it backwards either breaks every pull against an older server or blames the user's empty project. |
+| `PullRouting` | Which pull a project gets. A 404 means "nothing drawn yet" **or** "this API predates the native route"; a 409 `revit_native_unavailable` means "imported IFC — pull it as IFC", pinned against the server's verbatim body so that message is never shown to a user again. |
+| `IfcInspector` | What is read from an IFC before Revit sees it: IFC2x3 / IFC4 / IFC4.3 schemas, metric and imperial units, storeys, the elements and their GlobalIds, files that are cut off, half nonsense, empty, or not IFC at all, and a 60 000-element model in one pass. |
+| `IfcImportReport` | The reckoning after an IFC pull: native / family / fixed geometry per IFC type, and the difference between "the file has nothing to show" and "Revit could not build it". |
+| `PullFailure` | That a failed pull says which step failed — download, read, convert or save — because each has a different remedy. |
 | `RevitModel` (payload) | The client half of the `bimy-revit-model/1` contract with the app: field names, units, and an absent or `null` section meaning "none" rather than a lost build phase. |
 | `JsonFetcher` | Real sockets against a local server: conditional `If-None-Match` pulls, a bodiless 304, the server's own error message, and a transfer that dies halfway through without leaving a truncated model behind. |
 | `PullCache` | Per-environment ETags and `.rvt` paths — the record that makes a re-pull one round trip, and whose loss makes the next pull write `Tower (2).rvt` beside the file you were editing. |
@@ -448,9 +563,9 @@ Invoke-RestMethod -Uri "https://bimy.app/api/export/revit-model/$projectId" `
   -Headers @{ Authorization = "Bearer $t" } -OutFile payload.json
 ```
 
-### Testing the IFC fallback unattended
+### Testing the IFC import unattended
 
-The IFC fallback never waits on Revit's "errors must be addressed" dialog:
+The IFC import never waits on Revit's "errors must be addressed" dialog:
 `Services/Import/UnattendedFailureHandler` dismisses warnings, applies Revit's
 own fix to each error (unjoin before delete), and rolls back at once if an error
 has no way out, after which the import is retried without wall auto-join.
@@ -464,7 +579,8 @@ $env:BIMY_SELFTEST_RVT = 'C:\path\out.rvt'
 ```
 
 Revit converts the file, writes `out.rvt.selftest.txt` (first line `PASS` or
-`FAIL`, then counts and every failure it handled) and exits.
+`FAIL`, then counts, the element-by-element import report, every failure it
+handled, and what Revit made by category and API class) and exits.
 
 ### Packaging a Setup.exe locally
 
@@ -545,9 +661,10 @@ people out).
 | Path | Purpose |
 | --- | --- |
 | `session.json` | Environment + DPAPI-encrypted API token (current Windows user only). Migrated automatically from the old next-to-the-DLL location. |
-| `pulls.json` | Per environment + project: last ETag, publish time, the `.rvt` path, and when it was pulled. |
+| `pulls.json` | Per environment + project: last ETag (or, for an IFC pull, the fingerprint of the file), publish time, the `.rvt` path, and when it was pulled. |
 | `models\<projectId>\model.json` | The downloaded native payload. Scratch — safe to delete. |
-| `models\<projectId>\model.ifc` | The downloaded IFC (fallback path). Scratch — safe to delete. |
+| `models\<projectId>\model.ifc` | The downloaded IFC (imported models). Scratch — safe to delete. |
+| `models\<projectId>\import-report.txt` | The last IFC pull's full report: every IFC type, every element that did not arrive, every failure Revit raised. |
 | `bimy.log` | Append-only run log. Never auto-truncated. |
 
 Set **`BIMY_DATA_DIR`** to put all of that somewhere else — a machine whose
@@ -626,7 +743,7 @@ invisible to it. Open an issue with your install path.
 | A new element kind in Revit | Upstream first: the app's serializer (`frontend lib/ifc/revitModel.js`) must emit it — its parity tests force that. Then a factory in `Services/Import/` maps it to the Revit API (and until one exists, it is counted in the summary, never silently dropped). |
 | Better Revit material names | Upstream — the canonical → Revit template name map (`materialBridge.js`) feeds both the payload and the IFC. |
 | How a payload element becomes a Revit element | `Services/Import/*Factory.cs` — one factory per concern (walls, openings, slabs, roofs, solids, objects, rooms). |
-| IFC fallback options (intent, auto-join) | `Services/RevitIfcImporter.ConvertToRevit`. |
+| IFC import options (intent, auto-join) | `Services/RevitIfcImporter.ConvertToRevit`. |
 | Different save behaviour | `Services/TargetPath`. |
 | More columns / filters in the picker | `UI/ProjectPickerDialog` + `Models/ProjectDtos`. |
 | A new endpoint | `Models/BimyEnvironment` (URL) + `Services/BimyApi` (call). |

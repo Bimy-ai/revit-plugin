@@ -25,7 +25,8 @@ internal static class PullUx
         IReadOnlyDictionary<string, int>? counts,
         bool republished,
         ref string message,
-        string? detail = null)
+        string? detail = null,
+        string? note = null)
     {
         if (mode == PullMode.LinkIntoCurrent)
         {
@@ -42,7 +43,7 @@ internal static class PullUx
                 try
                 {
                     LinkInto(doc, rvtPath);
-                    ShowSummary(projectName, rvtPath, counts, linked: true, republished, detail);
+                    ShowSummary(projectName, rvtPath, counts, linked: true, republished, detail, note);
                     return Result.Succeeded;
                 }
                 catch (Exception ex)
@@ -66,7 +67,7 @@ internal static class PullUx
             return Result.Failed;
         }
 
-        ShowSummary(projectName, rvtPath, counts, linked: false, republished, detail);
+        ShowSummary(projectName, rvtPath, counts, linked: false, republished, detail, note);
         return Result.Succeeded;
     }
 
@@ -156,7 +157,8 @@ internal static class PullUx
         IReadOnlyDictionary<string, int>? counts,
         bool linked,
         bool republished,
-        string? detail = null)
+        string? detail = null,
+        string? note = null)
     {
         var what = counts is { Count: > 0 }
             ? string.Join("\n", counts.Select(kv => $"    {kv.Value,6:N0}   {kv.Key}"))
@@ -171,7 +173,9 @@ internal static class PullUx
         {
             MainIcon = TaskDialogIcon.TaskDialogIconInformation,
             MainInstruction = lead,
-            MainContent = what + "\n\nSaved to:\n" + rvtPath,
+            MainContent = what
+                          + (string.IsNullOrWhiteSpace(note) ? "" : "\n\n" + note)
+                          + "\n\nSaved to:\n" + rvtPath,
             CommonButtons = TaskDialogCommonButtons.Close,
         };
         if (!string.IsNullOrWhiteSpace(detail)) dialog.ExpandedContent = detail;

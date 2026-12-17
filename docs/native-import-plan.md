@@ -2,8 +2,19 @@
 
 Status: implemented alongside this document. The plugin's primary pull path is
 now **native Revit element creation from a parametric JSON payload**, with the
-IFC pipeline retained as the automatic fallback for projects whose model is an
-imported IFC file (where Revit's own IFC importer remains the honest converter).
+IFC pipeline as the route for projects whose model is an imported IFC file
+(where Revit's own IFC importer remains the honest converter).
+
+> **1.7.0 — how an imported model reaches Revit.** The routing below was
+> written when the API answered `{ "fallback": "revit-ifc" }` for an imported
+> model and served its IFC at `/api/export/revit-ifc/:id`. The API has since
+> removed that route and answers `409 revit_native_unavailable` instead, with
+> a message telling the user to download the IFC and open it in Revit by hand.
+> Plugin 1.6.0 showed that message and stopped — every imported project was
+> unloadable. From 1.7.0 the 409 is a ROUTE (`PullRouting.ImportedModel`): the
+> plugin pulls `GET /api/export/ifc-building/:id` — BIMy's general IFC
+> download, which every deployment serves — and runs it through
+> `RevitIfcImporter`. See "Imported models" at the end of this document.
 
 ## Why move off IFC for drawn projects
 
@@ -60,7 +71,7 @@ Mirrors the IFC route's own resolution rule:
 | Project state                                  | `/revit-model/:id` answers      | Plugin does |
 | ---------------------------------------------- | ------------------------------- | ----------- |
 | Drawn/sketched (no stored source IFC)          | the parametric JSON, ETag `"genm-<stamp>"` | **native build** |
-| Imported model (stored IFC), mixed, snapshots  | `{ "fallback": "revit-ifc" }`   | existing IFC pull |
+| Imported model (stored IFC), mixed, snapshots  | `409 revit_native_unavailable` (older deployments: `{ "fallback": "revit-ifc" }`) | IFC pull from `/ifc-building/:id` |
 | Nothing drawn or imported                      | 404 `nothing_to_load`           | "nothing to load" dialog |
 
 The plugin always calls `/revit-model` first with its cached ETag; a `304`
@@ -148,3 +159,64 @@ The add-in keeps loading on Revit 2022–2030: every API used exists in 2022
 4. Prod note: bimy.app picks the API change up only after the usual manual
    `infra/build.sh --stage=production`; until then the plugin's fallback keeps
    every pull working against old deployments (404 on `/revit-model` → IFC).
+
+## Imported models (1.7.0)
+
+BIMy holds an imported model as the IFC it arrived as. There is no parametric
+description of it, so there is nothing for the payload serializer to write —
+and writing one would mean re-deriving walls, hosts and layers from IFC
+geometry, on the server or here: exactly the second geometry authority this
+design exists to avoid (the API's own unwired attempt, `ifcStep.ts` /
+`ifcRevitModel.ts`, was deleted for that reason). The converter for an IFC is
+Revit's IFC importer.
+
+```
+ GET /revit-model/:id ── 409 revit_native_unavailable ──► PullRouting.ImportedModel
+                                                                  │
+ GET /ifc-building/:id ── STEP bytes, x-ifc-source ───────────────┤
+                                                                  ▼
+   IfcInspector          reads the file BEFORE Revit: is it an IFC at all, which
+   (Revit-free)          schema, which unit, how many storeys — and the list of
+                         every element with its GlobalId
+        │
+        ▼
+   RevitIfcImporter      OpenIFCDocument, parametric intent, never waiting on a
+   .ConvertToRevit       dialog (UnattendedFailureHandler); retried without
+                         auto-join when joins sink the import
+        │
+        ▼
+   IfcImportAudit        which GlobalIds are in the Revit document, and as what
+        │
+        ▼
+   IfcImportReport       the file's list against Revit's, element by element:
+   (Revit-free)          native / family / fixed geometry / no geometry in the
+                         file / NOT CONVERTED — dialog, log and import-report.txt
+```
+
+What Revit's importer makes of an IFC (measured with the self-test on IFC2x3,
+IFC4 and IFC4.3 files, Revit 2027):
+
+| IFC | Revit | Kind |
+| --- | --- | --- |
+| `IfcWall`, `IfcWallStandardCase` | `Wall` (a family in Walls when the body is a free-form solid) | native / family |
+| `IfcDoor`, `IfcWindow` | `FamilyInstance`, hosted by its wall, the wall cut | native |
+| `IfcColumn` | `FamilyInstance` in Columns / Structural Columns | native |
+| `IfcBeam`, `IfcMember` | `FamilyInstance` in Structural Framing | native |
+| `IfcSlab` | `Floor` when it is a flat plate (`FloorNativizer` rebuilds the importer's family, GlobalId and psets carried, kept only if the volume matches); otherwise a family in Floors / Structural Foundations | native / family |
+| `IfcRoof` | Roofs, as a family | family |
+| `IfcSpace` | `Room`, with room-separation lines where walls do not bound it | native |
+| `IfcBuildingStorey` | `Level` | native |
+| `IfcBuildingElementProxy`, IFC4.3 infrastructure elements | Generic Models | native |
+| property sets, quantities, predefined type | instance parameters (`Pset_WallCommon.IsExternal`, …) | — |
+| GlobalId | the built-in `IfcGUID` parameter | — |
+| materials | `Material` elements, assigned | — |
+
+"Family" is the honest word for a floor or roof here: the element is in the
+right category, schedules, tags and carries its properties, but it is edited
+in the family editor rather than by its sketch. The report says so per type
+instead of calling everything native.
+
+The drift guard for this path is not a parity test — nothing on this side
+writes the file — but the audit itself: an element with geometry that is not
+in the Revit document is named in the summary, every pull.
+

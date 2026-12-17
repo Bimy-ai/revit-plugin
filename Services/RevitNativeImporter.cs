@@ -16,11 +16,14 @@ namespace BimyRevit.Services;
 /// the single authority on what the building IS (the payload is written by the
 /// same generator as the IFC export); this side owns how it ARRIVES.
 ///
-/// The IFC pipeline remains the automatic fallback: the server answers
-/// `{ fallback: "revit-ifc" }` for imported-IFC projects, a 404 from an older
-/// deployment means the route doesn't exist yet, and a native build failure
-/// offers the IFC importer before giving up — no project that pulled before
-/// can stop pulling.
+/// A project whose model is an IMPORTED IFC has no such payload — the server
+/// answers 409 `revit_native_unavailable` — and is handed to
+/// <see cref="RevitIfcImporter"/>, which pulls the model as IFC and converts it
+/// with Revit's own importer. The same route catches an older deployment
+/// without the native payload (a framework 404, or the retired
+/// `{ fallback: "revit-ifc" }` marker) and a native build that failed, so no
+/// project that can be opened in BIMy is refused here because of how its model
+/// came to be.
 /// </summary>
 internal static class RevitNativeImporter
 {
@@ -52,11 +55,12 @@ internal static class RevitNativeImporter
                         progress.Report($"Downloading the model… {PullUx.Megabytes(bytes)}")),
                     ct: default));
         }
-        // Two meanings share the 404: a current API saying the project is empty
-        // (its body names `nothing_to_load`), or an older deployment without
-        // the route at all (a framework 404). The second still serves IFC —
-        // keep that pull working. PullRouting owns that call; anything it can't
-        // place falls through to the failure below.
+        // Statuses that mean something other than failure. A 404 is either a
+        // current API saying the project is empty (its body names
+        // `nothing_to_load`) or an older deployment without the route at all (a
+        // framework 404); a 409 `revit_native_unavailable` is a project whose
+        // model is an imported IFC. The last two both continue as an IFC pull.
+        // PullRouting owns the call; anything it can't place fails below.
         catch (BimyFetchException ex) when (PullRouting.ForFetchFailure(ex) != PayloadFetchRoute.Fail)
         {
             switch (PullRouting.ForFetchFailure(ex))
@@ -67,15 +71,18 @@ internal static class RevitNativeImporter
                 case PayloadFetchRoute.SessionRejected:
                     PullUx.ShowSessionRejected();
                     return Result.Cancelled;
+                case PayloadFetchRoute.ImportedModel:
+                    Log.Info("This project's model is an imported IFC — pulling it as IFC for Revit's importer.");
+                    return RevitIfcImporter.Run(uiApp, env, pick, token, ref message, IfcPullReason.ImportedModel);
                 default:
-                    Log.Info("revit-model answered 404 without the nothing_to_load marker — likely an older API. Falling back to IFC.");
-                    return RevitIfcImporter.Run(uiApp, env, pick, token, ref message);
+                    Log.Info("revit-model answered 404 without the nothing_to_load marker — likely an older API. Pulling IFC instead.");
+                    return RevitIfcImporter.Run(uiApp, env, pick, token, ref message, IfcPullReason.OlderApi);
             }
         }
         catch (Exception ex)
         {
             Log.Error("Failed to download the native model payload.", ex);
-            message = $"Could not download the model from BIMy: {ex.Message}";
+            message = PullFailure.Describe(PullStage.Download, ex.Message);
             return Result.Failed;
         }
 
@@ -107,7 +114,7 @@ internal static class RevitNativeImporter
             catch (Exception ex)
             {
                 Log.Error("Re-download after 304 failed.", ex);
-                message = $"Could not re-download the model from BIMy: {ex.Message}";
+                message = PullFailure.Describe(PullStage.Download, ex.Message);
                 return Result.Failed;
             }
         }
@@ -121,12 +128,13 @@ internal static class RevitNativeImporter
         catch (Exception ex)
         {
             Log.Error("Could not parse the native model payload — falling back to IFC.", ex);
-            return RevitIfcImporter.Run(uiApp, env, pick, token, ref message);
+            return RevitIfcImporter.Run(uiApp, env, pick, token, ref message, IfcPullReason.UnreadablePayload);
         }
         if (PullRouting.ForPayload(model, out var detour) == PayloadRoute.FallBackToIfc)
         {
             Log.Info($"Handing this project to the IFC path: {detour}.");
-            return RevitIfcImporter.Run(uiApp, env, pick, token, ref message);
+            return RevitIfcImporter.Run(uiApp, env, pick, token, ref message,
+                string.IsNullOrEmpty(model?.Fallback) ? IfcPullReason.UnreadablePayload : IfcPullReason.ImportedModel);
         }
         var payload = model!; // ForPayload only says Build for a real payload.
 
@@ -153,8 +161,8 @@ internal static class RevitNativeImporter
         {
             Log.Error("Native build failed.", ex);
             if (AskIfcFallback(ex.Message))
-                return RevitIfcImporter.Run(uiApp, env, pick, token, ref message);
-            message = $"Could not build the BIMy model natively: {ex.Message}";
+                return RevitIfcImporter.Run(uiApp, env, pick, token, ref message, IfcPullReason.NativeBuildFailed);
+            message = PullFailure.Describe(PullStage.Convert, ex.Message);
             return Result.Failed;
         }
 
@@ -168,7 +176,7 @@ internal static class RevitNativeImporter
         catch (Exception ex)
         {
             Log.Error("Could not save the built model.", ex);
-            message = $"The model was built, but saving it failed: {ex.Message}";
+            message = PullFailure.Describe(PullStage.Save, ex.Message);
             try { built.Document.Close(false); } catch { /* already closing */ }
             return Result.Failed;
         }

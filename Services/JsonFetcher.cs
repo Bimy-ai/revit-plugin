@@ -64,6 +64,18 @@ internal static class JsonFetcher
         public string? PublishedAt { get; init; }
         /// <summary>Bytes written. Zero on 304.</summary>
         public long Bytes { get; init; }
+        /// <summary>
+        /// SHA-256 of the bytes written, hex. The change detector for a route
+        /// that sends no ETag (the IFC download): the same bytes as last time
+        /// mean the same model, whatever the server did or did not say.
+        /// </summary>
+        public string? ContentHash { get; init; }
+        /// <summary>
+        /// Which artifact answered (<c>x-ifc-source</c>): <c>stored</c> for an
+        /// imported file exactly as it was uploaded, <c>published</c> for the
+        /// editor's own export of it, <c>generated</c> for a drawn project.
+        /// </summary>
+        public string? Source { get; init; }
     }
 
     /// <summary>
@@ -99,6 +111,7 @@ internal static class JsonFetcher
         var etag = response.Headers.ETag?.ToString();
         var name = Header(response, "x-ifc-name");
         var published = Header(response, "x-ifc-updated");
+        var source = Header(response, "x-ifc-source");
 
         if (response.StatusCode == HttpStatusCode.NotModified)
         {
@@ -121,6 +134,8 @@ internal static class JsonFetcher
         // can never leave a truncated file that the next run happily opens.
         var partPath = destPath + ".part";
         long total = 0;
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(
+            System.Security.Cryptography.HashAlgorithmName.SHA256);
         try
         {
             await using (var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
@@ -131,6 +146,7 @@ internal static class JsonFetcher
                 while ((read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
                 {
                     await file.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    hash.AppendData(buffer, 0, read);
                     total += read;
                     bytesRead?.Report(total);
                 }
@@ -152,6 +168,8 @@ internal static class JsonFetcher
             SuggestedName = Decode(name),
             PublishedAt = published,
             Bytes = total,
+            ContentHash = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant(),
+            Source = source,
         };
     }
 
