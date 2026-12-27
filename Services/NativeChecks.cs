@@ -129,8 +129,14 @@ internal static class NativeChecks
         {
             var at = (instance.Location as LocationPoint)?.Point;
             if (at is null) continue;
+            // On the instance's own storey: in plan, a door is often nearest
+            // to the window stacked above it.
+            var levelElev = (doc.GetElement(instance.LevelId) as Level)?.Elevation;
+            var storeys = centred.Storeys
+                .Where(st => levelElev is null || Math.Abs(ImportGeometry.Ft(st.ElevationMm) - levelElev.Value) < 0.05)
+                .Select(st => st.Index).ToHashSet();
             var nearest = centred.Openings
-                .Where(o => !o.Unfilled && o.Kind != "opening")
+                .Where(o => !o.Unfilled && o.Kind != "opening" && (storeys.Count == 0 || storeys.Contains(o.Storey)))
                 .OrderBy(o => Math.Pow(ImportGeometry.Ft(o.Center[0]) - at.X, 2)
                               + Math.Pow(ImportGeometry.Ft(o.Center[1]) - at.Y, 2))
                 .FirstOrDefault();
@@ -141,6 +147,27 @@ internal static class NativeChecks
         }
         Check(mismatched == 0, "each instance carries the size of the opening it stands in",
             $"{mismatched} mismatched");
+
+        // ── 2b. Every wall as thick as drawn ────────────────────────────────
+        // A type whose layers add up to something else must not win: built at
+        // the type, Courtyard Residences' 129 mm walls came out 500 mm.
+        sb.AppendLine("\n== wall thickness");
+        var thick = new List<string>();
+        var matched = 0;
+        var drawn = centred.Walls.Where(w => w.ThicknessMm > 0).ToList();
+        foreach (var wall in walls)
+        {
+            var comment = wall.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString() ?? "";
+            var dto = drawn.FirstOrDefault(d => comment.EndsWith(" · " + (d.Guid ?? d.Id)));
+            if (dto is null) continue;
+            matched++;
+            var width = Mm(wall.Width);
+            if (Math.Abs(width - dto.ThicknessMm) > 6)
+                thick.Add($"{wall.WallType.Name}: {width:0} mm, drawn {dto.ThicknessMm:0} mm");
+        }
+        Check(matched > 0 && thick.Count == 0, "every wall is as thick as drawn (within 6 mm)",
+            thick.Count == 0 ? $"{matched} wall(s)" : $"{thick.Count} of {matched} differ");
+        foreach (var line in thick.Distinct().Take(4)) sb.AppendLine("    · " + line);
 
         // ── 3. Where the building sits ──────────────────────────────────────
         sb.AppendLine("\n== position");

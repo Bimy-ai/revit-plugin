@@ -52,7 +52,23 @@ internal static class TypeFactory
     public static WallType WallTypeFor(BuildContext ctx, WallDto wall)
     {
         if (wall.TypeId is not null && ctx.WallTypes.TryGetValue(wall.TypeId, out var typed))
-            return typed;
+        {
+            if (!ctx.TypeDtos.TryGetValue(wall.TypeId, out var dto) || !WallLayers.Differs(wall.ThicknessMm, dto.Layers))
+                return typed;
+
+            // Drawn at another thickness than its type: the wall wins (see
+            // WallLayers), as a copy of the type at the drawn thickness.
+            var at = Bucket(wall.ThicknessMm);
+            var variantKey = $"{wall.TypeId}@{at}";
+            if (ctx.WallTypes.TryGetValue(variantKey, out var variant)) return variant;
+            var name = $"{dto.Name ?? "BIMy Wall"} ({at} mm)";
+            var vt = DuplicateWallBase(ctx, name);
+            ApplyLayers(ctx, vt.GetCompoundStructure(), cs => vt.SetCompoundStructure(cs),
+                WallLayers.Fit(dto.Layers!, at), name, wallLike: true);
+            Log.Info($"Wall type '{dto.Name ?? dto.Id}' adds up to {WallLayers.Total(dto.Layers):0} mm, " +
+                     $"its walls are drawn at {wall.ThicknessMm:0} mm: built those as '{vt.Name}'.");
+            return ctx.WallTypes[variantKey] = vt;
+        }
 
         // Untyped: one generated single-layer type per (≈5 mm bucket, material).
         var bucket = Bucket(wall.ThicknessMm);

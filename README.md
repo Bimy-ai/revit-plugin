@@ -85,8 +85,12 @@ wall cuts nothing and needs "Pick New Host" by hand — one Revit type per
 distinct opening size (a door's width and height *are* its type), floors and
 ceilings as sketch loops with the app's offsets, roofs as footprint roofs with
 `DefinesSlope` on exactly the eaves the app computed, rooms placed inside their
-derived boundaries, grids, layered compound types copied from Revit's own
-**Generic** type, and materials under Revit template names. The plan is
+derived boundaries (each level's room computation height is lifted inside its
+walls first: they start a slab above the level, and at Revit's default of 0 mm
+no room would close), grids, layered compound types copied from Revit's own
+**Generic** type (a wall drawn at another thickness than its type adds up to
+gets a copy of the type at its own thickness, the core taking up the
+difference), and materials under Revit template names. The plan is
 **centred on the project origin** on the way in, so a building the app places
 40 m from zero still opens in front of you. Revit itself does the joining, hosting, cutting and flooding —
 which is precisely what makes the result feel authored rather than imported.
@@ -405,11 +409,13 @@ revit-plugin/
 │   │   ├── SolidFactory.cs          # stairs/ramps/foundations… as DirectShapes
 │   │   ├── FurnitureFactory.cs      # catalog objects: shared DirectShapeTypes
 │   │   ├── RoomFactory.cs           # rooms at the app's interior points
+│   │   ├── RoomComputationHeight.cs # where Revit looks for a room's walls
 │   │   ├── ImportGeometry.cs        # mm→ft, rings→CurveLoops, arcs
 │   │   ├── PlanGeometry.cs          # the same arithmetic, Revit-free + tested
 │   │   ├── PlanCentering.cs         # put the building on Revit's origin
 │   │   ├── OpeningSize.cs           # a door's real size → its Revit type
 │   │   ├── WallDefaults.cs          # copy Generic, material "Default Wall"
+│   │   ├── WallLayers.cs            # a type's layers at the wall's drawn thickness
 │   │   ├── ParamSet.cs              # guarded parameter writes
 │   │   ├── FailurePolicy.cs         # attempt/escalation rules, Revit-free
 │   │   ├── UnattendedFailureHandler.cs
@@ -586,11 +592,14 @@ $env:BIMY_SELFTEST_RVT   = 'C:\path\out.rvt'
 Revit starts, builds the payload natively, saves the `.rvt`, writes
 `out.rvt.selftest.txt` and exits. The report's first line is `PASS` or `FAIL`,
 followed by what `Services/NativeChecks` asked of the finished model: every
-door and window hosted by a wall *and* listed among that wall's inserts, one
-Revit type per distinct payload size with each instance carrying the size of
-the opening it stands in, the plan centred on the origin, placeholder wall
-materials replaced by "Default Wall", and floors and ceilings still carrying
-their layers. Every one of those checks is there because it once shipped
+door and window hosted by a wall *and* cutting it (no wall solid across the
+opening's centre), every room placed, enclosed and within 10% of its payload
+area, one Revit type per distinct payload size with each instance carrying the
+size of the opening it stands in, every wall as thick as drawn, the plan
+centred on the origin, placeholder wall materials replaced by "Default Wall",
+and floors and ceilings still carrying their layers. The warnings the build
+deletes so no dialog interrupts it are written to the log by kind.
+Every one of those checks is there because it once shipped
 broken.
 
 Save a payload to feed it with:
