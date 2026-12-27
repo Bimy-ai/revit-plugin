@@ -16,6 +16,27 @@ internal static class RoomFactory
     {
         if (ctx.Model.Rooms.Count == 0) return;
 
+        // Each storey's flood plane inside its walls, or no room encloses.
+        foreach (var storey in ctx.Model.Rooms.Select(r => r.Storey).Distinct())
+        {
+            try
+            {
+                var level = ctx.LevelAt(storey);
+                var p = level.get_Parameter(BuiltInParameter.LEVEL_ROOM_COMPUTATION_HEIGHT);
+                if (p is null || p.IsReadOnly) continue;
+                var currentMm = p.AsDouble() * 304.8;
+                if (RoomComputationHeight.For(ctx.Model, storey, currentMm) is { } mm)
+                {
+                    p.Set(ImportGeometry.Ft(mm));
+                    Log.Info($"{level.Name}: room computation height {currentMm:0} → {mm:0} mm, inside its walls.");
+                }
+            }
+            catch (Exception ex)
+            {
+                ctx.Warn($"Storey {storey}: could not set the room computation height ({ex.Message}).");
+            }
+        }
+
         // Rooms flood against the CURRENT regenerated model — the walls were
         // committed by their own transaction, but inside ours nothing has
         // regenerated yet.

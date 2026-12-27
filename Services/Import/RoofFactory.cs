@@ -57,7 +57,9 @@ internal static class RoofFactory
                 footprint.Append(curve);
 
         FootPrintRoof roof;
-        ModelCurveArray mapping;
+        // Allocated, though it is an `out`: Revit's wrapper fills the array it is
+        // given and throws ArgumentNullException ("Value cannot be null.") for none.
+        var mapping = new ModelCurveArray();
         try
         {
             roof = doc.Create.NewFootPrintRoof(footprint, level, type, out mapping);
@@ -65,6 +67,7 @@ internal static class RoofFactory
         catch (Exception ex)
         {
             ctx.Warn($"Roof {dto.Id}: footprint rejected ({ex.Message}).");
+            Log.Info($"Roof {dto.Id}: footprint rejected by Revit: {ex}");
             return false;
         }
 

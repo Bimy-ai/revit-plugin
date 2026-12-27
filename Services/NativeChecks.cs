@@ -50,21 +50,60 @@ internal static class NativeChecks
         // ── 1. Hosting ──────────────────────────────────────────────────────
         sb.AppendLine("\n== hosting");
         var hostedByWall = instances.Count(i => i.Host is Wall);
-        var inserts = new HashSet<ElementId>();
-        foreach (var wall in walls)
-        {
-            try { foreach (var id in wall.FindInserts(true, false, true, true)) inserts.Add(id); }
-            catch { /* a wall with no inserts can throw on some versions */ }
-        }
-        var knownToTheirWall = instances.Count(i => inserts.Contains(i.Id));
+        // Asked of the geometry, not of Wall.FindInserts: Revit 2027 returns
+        // nothing from FindInserts for walls whose plan plainly shows every
+        // window cut, so a list of inserts proves nothing either way.
+        var uncut = instances.Where(i => i.Host is Wall w && !CutAtCentre(w, i)).ToList();
         sb.AppendLine($"  door/window instances: {instances.Count}");
         Check(instances.Count > 0, "doors and windows were placed as family instances");
         Check(hostedByWall == instances.Count, "every instance is hosted BY A WALL",
             $"{hostedByWall}/{instances.Count}");
-        Check(knownToTheirWall == instances.Count, "every instance is an insert IN its wall (so the wall is cut)",
-            $"{knownToTheirWall}/{instances.Count}");
-        foreach (var orphan in instances.Where(i => i.Host is not Wall || !inserts.Contains(i.Id)).Take(5))
-            sb.AppendLine($"    · {orphan.Name} host={Describe(orphan.Host)} insert={inserts.Contains(orphan.Id)}");
+        Check(uncut.Count == 0, "every instance cuts its wall (no wall solid across its centre)",
+            $"{instances.Count - uncut.Count}/{instances.Count}");
+        foreach (var orphan in instances.Where(i => i.Host is not Wall).Concat(uncut).Take(5))
+            sb.AppendLine($"    · {orphan.Name} host={Describe(orphan.Host)} cut={!uncut.Contains(orphan)}");
+        if (uncut.FirstOrDefault() is { Host: Wall pw })
+        {
+            // A wall with no hole in it is still the six faces of a box.
+            var faces = (pw.get_Geometry(new Options()) ?? Enumerable.Empty<GeometryObject>()).OfType<Solid>()
+                .Where(s => s.Volume > 1e-9).Sum(s => s.Faces.Size);
+            sb.AppendLine($"    first uncut host {Describe(pw)}: {faces} face(s)");
+        }
+
+        // ── 1b. Rooms ───────────────────────────────────────────────────────
+        // Placed by a point, a room takes whatever the walls around that point
+        // enclose at its level's computation height, or nothing: an unenclosed
+        // room has no area and draws a warning nobody sees.
+        var revitRooms = new FilteredElementCollector(doc)
+            .OfCategory(BuiltInCategory.OST_Rooms)
+            .OfType<Autodesk.Revit.DB.Architecture.Room>()
+            .ToList();
+        if (centred.Rooms.Count > 0)
+        {
+            sb.AppendLine("\n== rooms");
+            var enclosed = revitRooms.Count(r => r.Area > 1e-6);
+            Check(revitRooms.Count == centred.Rooms.Count, "every payload room was placed",
+                $"{revitRooms.Count}/{centred.Rooms.Count}");
+            Check(enclosed == revitRooms.Count, "every room is enclosed (has an area)",
+                $"{enclosed}/{revitRooms.Count}");
+            if (revitRooms.FirstOrDefault(r => r.Area <= 1e-6) is { Level: { } open })
+                sb.AppendLine($"    first open room's level {open.Name}: computation height " +
+                              $"{Mm(open.get_Parameter(BuiltInParameter.LEVEL_ROOM_COMPUTATION_HEIGHT)?.AsDouble() ?? 0):0} mm");
+            var off = new List<string>();
+            foreach (var r in revitRooms.Where(r => r.Area > 1e-6))
+            {
+                var comment = r.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString() ?? "";
+                var dto = centred.Rooms.FirstOrDefault(d => d.Guid is { Length: > 0 } g && comment.EndsWith(g));
+                if (dto is null || dto.Ring.Count < 3) continue;
+                var want = Math.Abs(ShoelaceMm2(dto.Ring)) / 1e6;
+                var area = r.Area * 0.09290304;
+                if (Math.Abs(area - want) > Math.Max(0.5, want * 0.10))
+                    off.Add($"{r.Number} {area:0.0} m² vs payload {want:0.0} m²");
+            }
+            Check(off.Count == 0, "each enclosed room's area is within 10% of its payload ring",
+                off.Count == 0 ? "" : $"{off.Count} differ");
+            foreach (var line in off.Take(6)) sb.AppendLine("    · " + line);
+        }
 
         // ── 2. Sizes ────────────────────────────────────────────────────────
         sb.AppendLine("\n== sizes");
@@ -195,6 +234,42 @@ internal static class NativeChecks
 
     private static string MaterialName(Document doc, ElementId id)
         => id == ElementId.InvalidElementId ? "<by category>" : doc.GetElement(id)?.Name ?? "<missing>";
+
+    /// <summary>
+    /// Whether <paramref name="wall"/> is open where <paramref name="instance"/>
+    /// stands: a line straight through the wall at the instance's centre meets
+    /// no wall solid when the opening was cut, and crosses the full thickness
+    /// when it was not.
+    /// </summary>
+    private static bool CutAtCentre(Wall wall, FamilyInstance instance)
+    {
+        var box = instance.get_BoundingBox(null);
+        if (box is null) return false;
+        var centre = (box.Min + box.Max) / 2;
+        var normal = wall.Orientation;
+        var reach = Math.Max(wall.Width, 0.1) * 2;
+        var through = Line.CreateBound(centre - normal * reach, centre + normal * reach);
+
+        var options = new SolidCurveIntersectionOptions();
+        foreach (var obj in wall.get_Geometry(new Options()) ?? Enumerable.Empty<GeometryObject>())
+        {
+            if (obj is not Solid { Volume: > 1e-9 } solid) continue;
+            if (solid.IntersectWithCurve(through, options).SegmentCount > 0) return false;
+        }
+        return true;
+    }
+
+    private static double ShoelaceMm2(IReadOnlyList<double[]> ring)
+    {
+        double a = 0;
+        for (var i = 0; i < ring.Count; i++)
+        {
+            var p = ring[i];
+            var q = ring[(i + 1) % ring.Count];
+            a += p[0] * q[1] - q[0] * p[1];
+        }
+        return a / 2;
+    }
 
     private static string Describe(Element? e)
         => e is null ? "none" : $"{e.GetType().Name}#{e.Id}";

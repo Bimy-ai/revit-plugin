@@ -132,6 +132,43 @@ public class PlanCenteringTests
     }
 
     [Fact]
+    public void CentresOnTheWallsWhateverADerivedShapeSays()
+    {
+        // From a traced plan: the open living/kitchen room's ring had one
+        // vertex 53 m west of a 17 m house. The house must still land centred,
+        // and the stray room moves with it rather than steering it.
+        var model = Square(2_000, 6_000, size: 17_000);
+        model.Rooms.Add(new RoomDto
+        {
+            Id = "r1",
+            Point = P(4_700, 11_000),
+            Ring = new List<double[]> { P(-53_061, 6_700), P(19_000, 6_700), P(19_000, 13_500) },
+        });
+
+        var offset = PlanCentering.Center(model);
+
+        Assert.Equal(-10_500, offset.Dx);
+        Assert.Equal(-14_500, offset.Dy);
+        Assert.Equal(new[] { -63_561.0, -7_800.0 }, model.Rooms[0].Ring[0]);
+    }
+
+    [Fact]
+    public void CentresAModelWithoutWallsOnWhatItHas()
+    {
+        var model = new RevitModel();
+        model.Floors.Add(new SlabDto
+        {
+            Id = "f1",
+            Ring = new List<double[]> { P(10_000, 20_000), P(11_000, 20_000), P(11_000, 21_000), P(10_000, 21_000) },
+        });
+
+        var offset = PlanCentering.Center(model);
+
+        Assert.Equal(-10_500, offset.Dx);
+        Assert.Equal(-20_500, offset.Dy);
+    }
+
+    [Fact]
     public void MovesAPlacedSolidByItsAnchorOnly()
     {
         // The extrusion rings of an anchored solid are local to it, so moving

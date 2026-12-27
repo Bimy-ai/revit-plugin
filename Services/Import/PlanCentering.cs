@@ -69,6 +69,13 @@ internal static class PlanCentering
         // can sit far outside the wall it belongs to, and would drag the box
         // with it.
         foreach (var w in model.Walls) { See(w.A); See(w.B); }
+
+        // Walls are the building. When there are any, they alone set the box:
+        // the rest is derived from them or hangs off them, and a derived shape
+        // can be wrong. A traced plan's room ring with one stray vertex 53 m out
+        // moved a 17 m house 27 m off the origin. Without walls, use what there is.
+        if (seen) return new Offset(-(minX + maxX) / 2, -(minY + maxY) / 2);
+
         foreach (var g in model.Grids) { See(g.A); See(g.B); }
         foreach (var s in model.Floors.Concat(model.Ceilings)) SeeRing(s.Ring);
         foreach (var r in model.Roofs) SeeRing(r.Ring);

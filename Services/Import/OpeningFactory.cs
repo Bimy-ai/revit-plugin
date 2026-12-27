@@ -18,6 +18,13 @@ internal static class OpeningFactory
 {
     public static void Build(BuildContext ctx)
     {
+        // Two passes. Revit cuts a host around an insert when it first
+        // regenerates the insert; set the insert's parameters before that and
+        // the cut is skipped and stays skipped: Revit 2027 left every window
+        // (whose sill is set here) standing in a solid wall, while the doors
+        // (which have no sill to set) cut theirs. So: place everything, let
+        // Revit regenerate once, and only then dress the instances.
+        var placed = new List<(FamilyInstance Instance, Models.OpeningDto Op, double BaseOffset)>();
         foreach (var op in ctx.Model.Openings)
         {
             try
@@ -52,7 +59,21 @@ internal static class OpeningFactory
                     CutOpening(ctx, host, op, level, countAs);
                     continue;
                 }
+                placed.Add((instance, op, baseOffset));
+            }
+            catch (Exception ex)
+            {
+                ctx.Warn($"Opening {op.Id}: {ex.Message}");
+            }
+        }
 
+        if (placed.Count == 0) return;
+        ctx.Doc.Regenerate();
+
+        foreach (var (instance, op, baseOffset) in placed)
+        {
+            try
+            {
                 // Windows hang off their sill-height instance parameter; doors
                 // sit on the wall base by construction.
                 if (op.Kind == "window" || op.SillMm > 0)
