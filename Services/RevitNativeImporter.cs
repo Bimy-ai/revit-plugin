@@ -149,17 +149,20 @@ internal static class RevitNativeImporter
         }
 
         // ── 5. Build natively; a failed build offers the IFC importer ────────
+        // Up from here until the summary: Revit's thread is ours throughout.
+        using var status = BuildStatus.Show(hwnd, "Load from BIMy", $"Building “{projectName}” in Revit…");
         NativeModelBuilder.Result built;
         try
         {
             Log.Info($"Building native model: {payload.Stats.GetValueOrDefault("walls")} walls, "
                      + $"{payload.Stats.GetValueOrDefault("floors")} floors, "
                      + $"{payload.Stats.GetValueOrDefault("rooms")} rooms declared.");
-            built = NativeModelBuilder.Build(uiApp.Application, payload, projectId);
+            built = NativeModelBuilder.Build(uiApp.Application, payload, projectId, status.Report);
         }
         catch (Exception ex)
         {
             Log.Error("Native build failed.", ex);
+            status.Dispose();
             if (AskIfcFallback(ex.Message))
                 return RevitIfcImporter.Run(uiApp, env, pick, token, ref message, IfcPullReason.NativeBuildFailed);
             message = PullFailure.Describe(PullStage.Convert, ex.Message);
@@ -169,6 +172,7 @@ internal static class RevitNativeImporter
         // ── 6. Save, remember, deliver ───────────────────────────────────────
         try
         {
+            status.Report($"Saving {Path.GetFileName(target)}…");
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             built.Document.SaveAs(target, new SaveAsOptions { OverwriteExistingFile = true });
             Log.Info($"Saved native model to {target}.");
@@ -195,7 +199,8 @@ internal static class RevitNativeImporter
         });
 
         var detail = PullSummary.Detail(built.Counts, built.Warnings, payload.Stats);
-        return PullUx.Deliver(uiApp, target, projectName, pick.Mode, built.Counts, republished: true, ref message, detail);
+        return PullUx.Deliver(uiApp, target, projectName, pick.Mode, built.Counts, republished: true, ref message, detail,
+            status: status);
     }
 
     private static bool AskIfcFallback(string error)

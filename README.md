@@ -211,7 +211,7 @@ What happens then:
 
 | Situation | What the add-in does |
 | --- | --- |
-| Model changed since your last pull | Downloads it (with a progress window), converts, asks where to save if a file is already there. |
+| Model changed since your last pull | Downloads it (with a progress window), converts with each step shown, asks where to save if a file is already there. |
 | Nothing has changed since your last pull | Offers to open the copy you already have, or re-import from scratch. |
 | The project's model is an imported IFC | Pulls the IFC, converts it with Revit's importer, and reports element by element what arrived (see [Imported IFC models](#imported-ifc-models)). |
 | Project has nothing to load (nothing drawn or imported yet) | Explains that, with a link that opens the project in BIMy. |
@@ -438,6 +438,7 @@ revit-plugin/
 │   ├── ProjectRows.cs           # what each picker row says (Revit-free)
 │   ├── RelativeTime.cs          # "3 min ago" / "yesterday"
 │   ├── ProgressWindow.cs        # modal progress for the network phase
+│   ├── BuildStatus.cs           # progress on its own thread while Revit's builds
 │   └── SetApiTokenDialog.cs     # environment + token
 │
 └── tests/BimyRevit.Tests/       # xUnit; see Tests below

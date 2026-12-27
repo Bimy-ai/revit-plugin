@@ -21,7 +21,8 @@ internal static class NativeModelBuilder
         IReadOnlyDictionary<string, int> Counts,
         IReadOnlyList<string> Warnings);
 
-    public static Result Build(Application app, RevitModel model, string projectId)
+    /// <param name="status">Told what is being built, for a status window; may be null.</param>
+    public static Result Build(Application app, RevitModel model, string projectId, Action<string>? status = null)
     {
         if (model.Storeys.Count == 0)
             throw new InvalidOperationException("The payload has no storeys — nothing to build.");
@@ -32,20 +33,26 @@ internal static class NativeModelBuilder
         if (!centred.IsNegligible)
             Log.Info($"Centred the plan on the project origin (moved {centred}).");
 
+        status?.Invoke("Creating a new Revit project…");
         var doc = NewDocument(app);
         try
         {
             var ctx = new BuildContext(doc, model, $"BIMy import {projectId}");
+            void Step(string name, Action<BuildContext> work, int count = 0)
+            {
+                status?.Invoke($"Building · {name}" + (count > 0 ? $" ({count})" : ""));
+                Phase(ctx, name, work);
+            }
 
-            Phase(ctx, "Levels and grids", c => { LevelFactory.Build(c); GridFactory.Build(c); });
-            Phase(ctx, "Materials and types", c => { MaterialFactory.Build(c); TypeFactory.Build(c); });
-            Phase(ctx, "Walls", WallFactory.Build);
-            Phase(ctx, "Doors and windows", OpeningFactory.Build);
-            Phase(ctx, "Floors and ceilings", SlabFactory.Build);
-            Phase(ctx, "Roofs", RoofFactory.Build);
-            Phase(ctx, "Structure and objects", c => { SolidFactory.Build(c); FurnitureFactory.Build(c); });
-            Phase(ctx, "Rooms", RoomFactory.Build);
-            Phase(ctx, "Finish", Finish);
+            Step("Levels and grids", c => { LevelFactory.Build(c); GridFactory.Build(c); });
+            Step("Materials and types", c => { MaterialFactory.Build(c); TypeFactory.Build(c); });
+            Step("Walls", WallFactory.Build, model.Walls.Count);
+            Step("Doors and windows", OpeningFactory.Build, model.Openings.Count);
+            Step("Floors and ceilings", SlabFactory.Build);
+            Step("Roofs", RoofFactory.Build, model.Roofs.Count);
+            Step("Structure and objects", c => { SolidFactory.Build(c); FurnitureFactory.Build(c); });
+            Step("Rooms", RoomFactory.Build, model.Rooms.Count);
+            Step("Finish", Finish);
 
             foreach (var u in model.Unhandled)
                 ctx.Warn($"{u.Count} × {u.Kind ?? u.Shape ?? "element"} had no native mapping upstream.");

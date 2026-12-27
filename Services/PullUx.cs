@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 using BimyRevit.Models;
@@ -26,7 +27,8 @@ internal static class PullUx
         bool republished,
         ref string message,
         string? detail = null,
-        string? note = null)
+        string? note = null,
+        BuildStatus? status = null)
     {
         if (mode == PullMode.LinkIntoCurrent)
         {
@@ -42,7 +44,9 @@ internal static class PullUx
             {
                 try
                 {
+                    status?.Report($"Linking {Path.GetFileName(rvtPath)}…");
                     LinkInto(doc, rvtPath);
+                    status?.Dispose();
                     ShowSummary(projectName, rvtPath, counts, linked: true, republished, detail, note);
                     return Result.Succeeded;
                 }
@@ -57,6 +61,7 @@ internal static class PullUx
 
         try
         {
+            status?.Report($"Opening {Path.GetFileName(rvtPath)}…");
             uiApp.OpenAndActivateDocument(rvtPath);
             Log.Info($"Opened pulled model as {rvtPath}");
         }
@@ -67,6 +72,7 @@ internal static class PullUx
             return Result.Failed;
         }
 
+        status?.Dispose();
         ShowSummary(projectName, rvtPath, counts, linked: false, republished, detail, note);
         return Result.Succeeded;
     }
