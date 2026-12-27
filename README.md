@@ -740,7 +740,10 @@ detect that Revit — it probes for `C:\Program Files\Autodesk\Revit <year>\Revi
 so a non-default install location is the usual cause.
 
 **"Load from BIMy" is greyed out.**
-No verified session. **Set API token…**, then check **Status & log**.
+No session is saved on this machine, or BIMy rejected the saved one.
+**Set API token…**, then check **Status & log**; both work from Revit's start
+page. If BIMy can't be reached when Revit starts, the button stays available
+and checks the session again when you press it.
 
 **"This project has nothing to load yet".**
 The project has no drawn or imported building for the API to serve. The dialog

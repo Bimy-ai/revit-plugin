@@ -26,11 +26,17 @@ public sealed class LoadFromBimyCommand : IExternalCommand
 
         if (!SessionState.IsConnected)
         {
+            // Saved but not verified means BIMy could not be reached, not that the
+            // token is wrong: sending the user to "Set API token…" would not help.
+            var unreachable = SessionState.HasSession;
             new TaskDialog("Load from BIMy")
             {
                 MainIcon = TaskDialogIcon.TaskDialogIconWarning,
-                MainInstruction = "Not connected to BIMy",
-                MainContent = "Use BIMy → Set API token… to set up a session, then try again.",
+                MainInstruction = unreachable ? "BIMy can't be reached right now" : "Not connected to BIMy",
+                MainContent = unreachable
+                    ? "Your saved session is kept. Check this computer's connection to BIMy and try again; "
+                      + "BIMy → Status & log shows the details."
+                    : "Use BIMy → Set API token… to set up a session, then try again.",
             }.Show();
             return Result.Cancelled;
         }

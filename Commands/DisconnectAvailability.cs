@@ -7,5 +7,5 @@ namespace BimyRevit.Commands;
 public sealed class DisconnectAvailability : IExternalCommandAvailability
 {
     public bool IsCommandAvailable(UIApplication applicationData, CategorySet selectedCategories)
-        => SessionState.IsConnected;
+        => SessionState.HasSession;
 }

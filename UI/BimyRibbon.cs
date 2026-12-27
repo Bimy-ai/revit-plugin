@@ -60,6 +60,7 @@ internal static class BimyRibbon
                     "Generate an API token in BIMy under Settings → API tokens, then paste it here and "
                     + "pick the matching environment. The token is stored encrypted for your Windows "
                     + "account only. The environment is locked while a session exists — disconnect to change it.",
+                AvailabilityClassName = typeof(AlwaysAvailable).FullName,
             },
             new PushButtonData(
                 "BimyDisconnect",
@@ -77,6 +78,7 @@ internal static class BimyRibbon
                 typeof(BimyStatusCommand).FullName)
             {
                 ToolTip = "Who's connected, which environment, add-in version, and where the log is.",
+                AvailabilityClassName = typeof(AlwaysAvailable).FullName,
             });
     }
 

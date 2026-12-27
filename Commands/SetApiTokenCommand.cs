@@ -7,7 +7,7 @@ using BimyRevit.UI;
 
 namespace BimyRevit.Commands;
 
-[Transaction(TransactionMode.ReadOnly)]
+[Transaction(TransactionMode.Manual)] // not ReadOnly: no document needed, it runs from the start page
 [Regeneration(RegenerationOption.Manual)]
 public sealed class SetApiTokenCommand : IExternalCommand
 {
