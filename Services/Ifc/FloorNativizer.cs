@@ -21,8 +21,13 @@ namespace BimyRevit.Services.Ifc;
 /// plate (one solid, horizontal top, volume equal to area × thickness), and the
 /// new floor is kept only if Revit built it with the same volume. Anything
 /// else — a sloped slab, a stepped one, a waffle — stays the family it was,
-/// which loses nothing. One element at a time, each in its own sub-transaction,
-/// so a slab Revit refuses costs that slab's upgrade and nothing more.
+/// which loses nothing.
+///
+/// All the floors are made first and checked after one regeneration: a
+/// regeneration per slab cost 8 s each on a domed model (38 slabs, five
+/// minutes). If that pass fails as a whole, it falls back to one slab at a
+/// time, each in its own sub-transaction, so a slab Revit refuses costs that
+/// slab's upgrade and nothing more.
 /// </summary>
 internal static class FloorNativizer
 {
@@ -53,6 +58,85 @@ internal static class FloorNativizer
             .OrderBy(l => l.Elevation).ToList();
         if (levels.Count == 0) return new Outcome(0, candidates.Count);
 
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var outcome = Together(doc, candidates, levels) ?? OneByOne(doc, candidates, levels);
+        Log.Info($"Rebuilt {outcome.Rebuilt} of {candidates.Count} imported slab(s) as native Revit floors in {clock.Elapsed.TotalSeconds:0}s.");
+        return outcome;
+    }
+
+    private static void Quiet(Transaction tx)
+    {
+        var options = tx.GetFailureHandlingOptions();
+        options.SetFailuresPreprocessor(new SuppressWarningsPreprocessor());
+        options.SetClearAfterRollback(true);
+        options.SetForcedModalHandling(true);
+        tx.SetFailureHandlingOptions(options);
+    }
+
+    /// <summary>Every plate at once, one regeneration; null if the pass failed and nothing changed.</summary>
+    private static Outcome? Together(Document doc, List<FamilyInstance> candidates, List<Level> levels)
+    {
+        var types = new Dictionary<(long ThicknessMm, ElementId Material), ElementId>();
+        var made = new List<(ElementId Slab, Floor Floor, double Volume, double TopZ, List<Value> Carried)>();
+        using var tx = new Transaction(doc, "BIMy · Rebuild slabs as floors");
+        try
+        {
+            tx.Start();
+            Quiet(tx);
+            foreach (var slab in candidates)
+            {
+                using var step = new SubTransaction(doc);
+                try
+                {
+                    step.Start();
+                    var plan = Plan(doc, slab, levels, types);
+                    if (plan is null) { step.RollBack(); continue; }
+                    var floor = Floor.Create(doc, plan.Loops, plan.Type, plan.Level.Id);
+                    floor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.Set(plan.TopZ - plan.Level.Elevation);
+                    step.Commit();
+                    made.Add((slab.Id, floor, plan.Volume, plan.TopZ, Carry(slab)));
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"Slab {slab.Id} stays a family: {ex.Message}");
+                    try { if (step.HasStarted() && !step.HasEnded()) step.RollBack(); } catch { /* already undone */ }
+                    types.Clear(); // a rolled-back step may have taken a new type with it
+                }
+            }
+            if (made.Count == 0) { tx.RollBack(); return new Outcome(0, candidates.Count); }
+            doc.Regenerate();
+
+            var drop = new List<ElementId>();
+            var rebuilt = 0;
+            foreach (var m in made)
+            {
+                if (Same(m.Floor, m.Volume, m.TopZ))
+                {
+                    drop.Add(m.Slab);
+                    Restore(m.Floor, m.Carried);
+                    rebuilt++;
+                }
+                else drop.Add(m.Floor.Id);
+            }
+            doc.Delete(drop);
+            if (rebuilt == 0) { tx.RollBack(); return new Outcome(0, candidates.Count); }
+            if (tx.Commit() != TransactionStatus.Committed)
+            {
+                Log.Warn("Rebuilding the slabs together was rolled back by Revit; rebuilding them one at a time.");
+                return null;
+            }
+            return new Outcome(rebuilt, candidates.Count - rebuilt);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Rebuilding the slabs together failed ({ex.Message}); rebuilding them one at a time.");
+            try { if (tx.HasStarted() && !tx.HasEnded()) tx.RollBack(); } catch { /* already undone */ }
+            return null;
+        }
+    }
+
+    private static Outcome OneByOne(Document doc, List<FamilyInstance> candidates, List<Level> levels)
+    {
         var types = new Dictionary<(long ThicknessMm, ElementId Material), ElementId>();
         var rebuilt = 0;
 
@@ -60,11 +144,7 @@ internal static class FloorNativizer
         try
         {
             tx.Start();
-            var options = tx.GetFailureHandlingOptions();
-            options.SetFailuresPreprocessor(new SuppressWarningsPreprocessor());
-            options.SetClearAfterRollback(true);
-            options.SetForcedModalHandling(true);
-            tx.SetFailureHandlingOptions(options);
+            Quiet(tx);
 
             foreach (var slab in candidates)
             {
@@ -77,17 +157,22 @@ internal static class FloorNativizer
                         step.Commit();
                         rebuilt++;
                     }
-                    else step.RollBack();
+                    else
+                    {
+                        step.RollBack();
+                        types.Clear(); // the rolled-back step may have taken a new floor type with it
+                    }
                 }
                 catch (Exception ex)
                 {
                     Log.Warn($"Slab {slab.Id} stays a family: {ex.Message}");
                     try { if (step.HasStarted() && !step.HasEnded()) step.RollBack(); } catch { /* already undone */ }
+                    types.Clear();
                 }
             }
 
-            if (rebuilt > 0) tx.Commit();
-            else tx.RollBack();
+            if (rebuilt == 0) tx.RollBack();
+            else if (tx.Commit() != TransactionStatus.Committed) rebuilt = 0;
         }
         catch (Exception ex)
         {
@@ -97,16 +182,18 @@ internal static class FloorNativizer
             return new Outcome(0, candidates.Count);
         }
 
-        Log.Info($"Rebuilt {rebuilt} of {candidates.Count} imported slab(s) as native Revit floors.");
         return new Outcome(rebuilt, candidates.Count - rebuilt);
     }
 
-    private static bool Rebuild(
+    private sealed record PlateFloor(IList<CurveLoop> Loops, ElementId Type, Level Level, double TopZ, double Volume);
+
+    /// <summary>What floor would be this slab, if the slab is a flat plate: null otherwise.</summary>
+    private static PlateFloor? Plan(
         Document doc, FamilyInstance slab, List<Level> levels,
         Dictionary<(long, ElementId), ElementId> types)
     {
         var solid = SingleSolid(slab);
-        if (solid is null) return false;
+        if (solid is null) return null;
 
         // The plate test: a horizontal top face whose area times the solid's
         // height is the solid's volume. Anything stepped, sloped or hollowed
@@ -120,13 +207,13 @@ internal static class FloorNativizer
                 top = planar;
             if (planar.FaceNormal.IsAlmostEqualTo(-XYZ.BasisZ)) bottomZ = Math.Min(bottomZ, planar.Origin.Z);
         }
-        if (top is null || bottomZ == double.MaxValue) return false;
+        if (top is null || bottomZ == double.MaxValue) return null;
         var thickness = top.Origin.Z - bottomZ;
-        if (thickness <= 1e-4 || solid.Volume <= 1e-9) return false;
-        if (Math.Abs(top.Area * thickness - solid.Volume) > solid.Volume * VolumeTolerance) return false;
+        if (thickness <= 1e-4 || solid.Volume <= 1e-9) return null;
+        if (Math.Abs(top.Area * thickness - solid.Volume) > solid.Volume * VolumeTolerance) return null;
 
         var loops = top.GetEdgesAsCurveLoops();
-        if (loops is null || loops.Count == 0) return false;
+        if (loops is null || loops.Count == 0) return null;
 
         // The level the importer put the slab on, else the highest one at or
         // below its top — where a user would have drawn it.
@@ -137,18 +224,31 @@ internal static class FloorNativizer
 
         var material = MaterialOf(solid);
         var typeId = TypeFor(doc, thickness, material, types);
-        if (typeId == ElementId.InvalidElementId) return false;
+        if (typeId == ElementId.InvalidElementId) return null;
+        return new PlateFloor(loops, typeId, level, topZ, solid.Volume);
+    }
+
+    /// <summary>Believe the result, not the intent: the floor must be the same body, at the same height.</summary>
+    private static bool Same(Floor floor, double volume, double topZ)
+    {
+        var made = SingleSolid(floor);
+        if (made is null || Math.Abs(made.Volume - volume) > volume * VolumeTolerance) return false;
+        var box = floor.get_BoundingBox(null);
+        return box is not null && Math.Abs(box.Max.Z - topZ) <= 0.01;
+    }
+
+    private static bool Rebuild(
+        Document doc, FamilyInstance slab, List<Level> levels,
+        Dictionary<(long, ElementId), ElementId> types)
+    {
+        var plan = Plan(doc, slab, levels, types);
+        if (plan is null) return false;
 
         var carried = Carry(slab);
-        var floor = Floor.Create(doc, loops, typeId, level.Id);
-        floor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.Set(topZ - level.Elevation);
+        var floor = Floor.Create(doc, plan.Loops, plan.Type, plan.Level.Id);
+        floor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.Set(plan.TopZ - plan.Level.Elevation);
         doc.Regenerate();
-
-        // Believe the result, not the intent: the floor must be the same body.
-        var made = SingleSolid(floor);
-        if (made is null || Math.Abs(made.Volume - solid.Volume) > solid.Volume * VolumeTolerance) return false;
-        var box = floor.get_BoundingBox(null);
-        if (box is null || Math.Abs(box.Max.Z - topZ) > 0.01) return false;
+        if (!Same(floor, plan.Volume, plan.TopZ)) return false;
 
         doc.Delete(slab.Id);
         Restore(floor, carried);

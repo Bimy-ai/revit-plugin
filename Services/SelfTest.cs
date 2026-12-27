@@ -109,7 +109,16 @@ internal static class SelfTest
             if (facts.Blocker is { } blocker) throw new InvalidOperationException("Inspection refused the file: " + blocker);
 
             var classes = new StringBuilder();
-            var converted = RevitIfcImporter.ConvertToRevit(app, ifc, rvt, facts, doc => { DescribeClasses(doc, classes); DescribeGuids(doc, facts, classes); });
+            var converted = RevitIfcImporter.ConvertToRevit(app, ifc, rvt, facts, doc =>
+            {
+                DescribeClasses(doc, classes); DescribeGuids(doc, facts, classes);
+                try { DumpElements(doc, rvt + ".elements.tsv"); }
+                catch (Exception ex) { classes.AppendLine($"\n== element dump failed: {ex.Message}"); }
+                try { DescribeLooks(doc, classes); }
+                catch (Exception ex) { classes.AppendLine($"\n== looks failed: {ex.Message}"); }
+                try { Pictures(doc, rvt, classes); }
+                catch (Exception ex) { classes.AppendLine($"\n== pictures failed: {ex.Message}"); }
+            });
             var audit = new IfcImportReport(facts, converted.Arrival);
             File.WriteAllText(report,
                 "PASS\n"
@@ -192,6 +201,132 @@ internal static class SelfTest
                     sb.AppendLine($"        {name} = {p.AsValueString() ?? p.AsString()}  (hasValue {p.HasValue})");
             }
         }
+    }
+
+    /// <summary>
+    /// One line per model element — IfcGUID, category, class, family/type, the
+    /// materials its geometry wears, its bounding box — for joining with the
+    /// IFC file outside Revit.
+    /// </summary>
+    private static void DumpElements(Document doc, string path)
+    {
+        var sb = new StringBuilder("guid\tcategory\tclass\tfamily\ttype\tmaterials\tbbox_m\tid\n");
+        foreach (var e in new FilteredElementCollector(doc).WhereElementIsNotElementType())
+        {
+            if (e.Category is null || e.Category.CategoryType != CategoryType.Model) continue;
+            var guid = e.get_Parameter(BuiltInParameter.IFC_GUID)?.AsString() ?? "";
+            string mats;
+            try { mats = string.Join("|", e.GetMaterialIds(false).Select(id => (doc.GetElement(id) as Material)?.Name ?? "?")); }
+            catch { mats = "!"; }
+            var fam = e is FamilyInstance fi ? fi.Symbol?.Family?.Name ?? "" : "";
+            var type = doc.GetElement(e.GetTypeId())?.Name ?? "";
+            var b = e.get_BoundingBox(null);
+            var bb = b is null ? "" : $"{b.Min.X * .3048:0.##},{b.Min.Y * .3048:0.##},{b.Min.Z * .3048:0.##},{b.Max.X * .3048:0.##},{b.Max.Y * .3048:0.##},{b.Max.Z * .3048:0.##}";
+            sb.Append(guid).Append('\t').Append(e.Category.Name).Append('\t').Append(e.GetType().Name).Append('\t')
+              .Append(fam.Replace('\t', ' ')).Append('\t').Append(type.Replace('\t', ' ')).Append('\t').Append(mats).Append('\t').Append(bb).Append('\t').Append(e.Id).Append('\n');
+        }
+        File.WriteAllText(path, sb.ToString());
+    }
+
+    /// <summary>
+    /// What the model will look like, in words: the materials each category
+    /// ended up wearing (and their shading colours), and the biggest elements —
+    /// a stray line far away is what makes "zoom to fit" show a dot.
+    /// </summary>
+    private static void DescribeLooks(Document doc, StringBuilder sb)
+    {
+        string Rgb(Material? m) => m is null ? "?" : m.Color.IsValid ? $"rgb({m.Color.Red},{m.Color.Green},{m.Color.Blue})" : "rgb(invalid)";
+        var els = new FilteredElementCollector(doc).WhereElementIsNotElementType()
+            .Where(e => e is not View && e.Category is not null && e.Category.CategoryType == CategoryType.Model
+                        && e.Category.BuiltInCategory != BuiltInCategory.OST_Materials)
+            .ToList();
+        sb.AppendLine("\n== looks: materials by category");
+        foreach (var g in els.GroupBy(e => e.Category!.Name).OrderBy(g => g.Key))
+        {
+            var seen = new Dictionary<string, int>();
+            foreach (var e in g)
+            {
+                string key;
+                try
+                {
+                    var ids = e.GetMaterialIds(false);
+                    key = ids.Count == 0 ? "(no material)"
+                        : string.Join(" + ", ids.Select(id => doc.GetElement(id) as Material).Where(m => m is not null).Take(3).Select(m => $"{m!.Name} {Rgb(m)}"));
+                }
+                catch { key = "(unreadable)"; }
+                seen[key] = seen.GetValueOrDefault(key) + 1;
+            }
+            var style = g.First().Category!.Material;
+            sb.AppendLine($"  {g.Key} — category material: {(style is null ? "none" : style.Name + " " + Rgb(style))}");
+            foreach (var kv in seen.OrderByDescending(k => k.Value).Take(4))
+                sb.AppendLine($"      {kv.Value,5} × {kv.Key}");
+        }
+        sb.AppendLine("\n== looks: largest elements (bounding-box diagonal, m)");
+        var sized = els.Select(e => (E: e, B: e.get_BoundingBox(null))).Where(x => x.B is not null)
+            .Select(x => (x.E, x.B, D: x.B!.Max.DistanceTo(x.B.Min) * 0.3048)).OrderByDescending(x => x.D).ToList();
+        foreach (var x in sized.Take(8))
+            sb.AppendLine($"  {x.D,9:0.0}  {x.E.Category!.Name} / {x.E.GetType().Name} “{x.E.Name}” id {x.E.Id} min({x.B!.Min.X * 0.3048:0},{x.B.Min.Y * 0.3048:0},{x.B.Min.Z * 0.3048:0})");
+        if (sized.Count > 2) sb.AppendLine($"  median diagonal: {sized[sized.Count / 2].D:0.0}");
+    }
+
+    /// <summary>
+    /// Two shaded isometric pictures of what Revit made (from the south-east and
+    /// the north-west), written next to the .rvt — the counts say what arrived,
+    /// these say whether it looks like the building.
+    /// </summary>
+    private static void Pictures(Document doc, string rvt, StringBuilder sb)
+    {
+        var vft = new FilteredElementCollector(doc).OfClass(typeof(ViewFamilyType)).Cast<ViewFamilyType>()
+            .First(v => v.ViewFamily == ViewFamily.ThreeDimensional);
+        var box = new FilteredElementCollector(doc).WhereElementIsNotElementType()
+            .Where(e => e is FamilyInstance or HostObject or DirectShape && e.Category is { CategoryType: CategoryType.Model })
+            .Select(e => e.get_BoundingBox(null)).Where(b => b is not null).ToList();
+        if (box.Count == 0) { sb.AppendLine("\n== pictures: nothing to draw"); return; }
+        var min = new XYZ(box.Min(b => b!.Min.X), box.Min(b => b!.Min.Y), box.Min(b => b!.Min.Z));
+        var max = new XYZ(box.Max(b => b!.Max.X), box.Max(b => b!.Max.Y), box.Max(b => b!.Max.Z));
+        var center = (min + max) / 2;
+        var views = new List<(View3D View, string Name)>();
+        using (var t = new Transaction(doc, "self-test pictures"))
+        {
+            t.Start();
+            foreach (var (name, fwd) in new[] { ("se", new XYZ(-1, 1, -0.8)), ("nw", new XYZ(1, -1, -0.8)) })
+            {
+                var v = View3D.CreateIsometric(doc, vft.Id);
+                v.Name = "selftest " + name;
+                var f = fwd.Normalize();
+                var up = (XYZ.BasisZ - f * f.DotProduct(XYZ.BasisZ)).Normalize();
+                v.SetOrientation(new ViewOrientation3D(center - f * 500, up, f));
+                v.DisplayStyle = DisplayStyle.ShadingWithEdges;
+                v.DetailLevel = ViewDetailLevel.Fine;
+                foreach (Category c in doc.Settings.Categories)
+                {
+                    var hide = c.Name.Contains("Opening", StringComparison.OrdinalIgnoreCase)
+                               || c.BuiltInCategory is BuiltInCategory.OST_Levels or BuiltInCategory.OST_Grids or BuiltInCategory.OST_Lines
+                                   or BuiltInCategory.OST_RoomSeparationLines;
+                    if (hide && v.CanCategoryBeHidden(c.Id)) v.SetCategoryHidden(c.Id, true);
+                }
+                views.Add((v, name));
+            }
+            t.Commit();
+        }
+        var dir = Path.GetDirectoryName(rvt)!;
+        var stem = Path.GetFileNameWithoutExtension(rvt);
+        foreach (var (v, name) in views)
+        {
+            var options = new ImageExportOptions
+            {
+                ExportRange = ExportRange.SetOfViews,
+                FilePath = Path.Combine(dir, $"{stem}.{name}"),
+                HLRandWFViewsFileType = ImageFileType.PNG,
+                ShadowViewsFileType = ImageFileType.PNG,
+                ImageResolution = ImageResolution.DPI_150,
+                ZoomType = ZoomFitType.FitToPage,
+                PixelSize = 1400,
+            };
+            options.SetViewsAndSheets(new List<ElementId> { v.Id });
+            doc.ExportImage(options);
+        }
+        sb.AppendLine($"\n== pictures: {views.Count} written to {dir}");
     }
 
     // Nothing is open and nothing is unsaved: leave without the shutdown

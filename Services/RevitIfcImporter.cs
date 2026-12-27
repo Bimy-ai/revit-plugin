@@ -269,15 +269,46 @@ internal static class RevitIfcImporter
         IfcFileFacts facts, Action<Document>? examine = null)
     {
         Document? ifcDoc = null;
+        string? styledPath = null;
         try
         {
-            ifcDoc = OpenUnattended(app, ifcPath, out var detail);
+            // Geometry that only its element's material colours would come out
+            // in the category's default colour (a marble dome in "Default Roof"
+            // green): open a copy that styles it with that material instead.
+            // Never fatal — the original file is the fallback.
+            var openPath = ifcPath;
+            try
+            {
+                var clock0 = Stopwatch.StartNew();
+                var styled = IfcStyler.Prepare(ifcPath);
+                if (styled.Path is not null)
+                {
+                    openPath = styledPath = styled.Path;
+                    Log.Info($"Styled {styled.StyledItems:N0} piece(s) of geometry of {styled.Elements:N0} element(s) "
+                             + $"with their materials' colours in {clock0.Elapsed.TotalSeconds:0.0}s.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"Material colours not prepared, opening the IFC as it is: {ex.Message}");
+                openPath = ifcPath;
+            }
+
+            ifcDoc = OpenUnattended(app, openPath, out var detail);
 
             // Slabs the importer left as one-off families become real floors
             // where they are plain plates. Never fatal: a slab that cannot be
             // rebuilt stays exactly what the importer made.
             try { FloorNativizer.Run(ifcDoc); }
             catch (Exception ex) { Log.Warn($"Floor rebuild skipped: {ex.Message}"); }
+
+            // One material per IFC material, where the importer made two
+            // (one for wall layers, one for styled geometry). Never fatal.
+            if (styledPath is not null)
+            {
+                try { MaterialTidy.Run(ifcDoc); }
+                catch (Exception ex) { Log.Warn($"Material tidy-up skipped: {ex.Message}"); }
+            }
 
             var counts = CountElements(ifcDoc);
             // Read while the document is still open: which GlobalIds arrived,
@@ -310,6 +341,10 @@ internal static class RevitIfcImporter
             // Close the importer's copy whether or not SaveAs threw, so a failed
             // save doesn't leave an orphan document open in the session.
             try { ifcDoc?.Close(false); } catch { /* already closing */ }
+            if (styledPath is not null)
+            {
+                try { File.Delete(styledPath); } catch { /* a leftover copy in the model folder is harmless */ }
+            }
         }
     }
 

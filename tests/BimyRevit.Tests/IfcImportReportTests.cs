@@ -219,6 +219,71 @@ public class IfcImportReportTests
         Assert.Equal(0, report.Lost);
         Assert.False(report.HasLosses);
         Assert.Contains("arrived as their parts", report.Detail());
+        // The roof is its planes in Revit: not counted among what should arrive on its own.
+        Assert.Equal("2 of 2 IFC elements are in the Revit model — all as native Revit elements. "
+                     + "1 assembly is there as its parts.", report.Headline());
+    }
+
+    [Fact]
+    public void AStairRevitBuiltAsOneElementHasItsWholeSelfInIt()
+    {
+        // Revit makes one element of a stair and its flights and landing, and
+        // that element keeps the first flight's GlobalId. The other flight and
+        // the landing are inside it, not lost.
+        var fixture = new IfcFixture();
+        var stair = fixture.Add("IFCSTAIR", "Stair", geometry: false);
+        var first = fixture.Add("IFCSTAIRFLIGHT", "Flight 1");
+        fixture.Add("IFCSTAIRFLIGHT", "Flight 2");
+        fixture.Add("IFCSLAB", "Landing");
+        fixture.Aggregate(stair.Id, first.Id, first.Id + 1, first.Id + 2);
+
+        var report = Report(fixture, Arrival(0, (first.Guid, ArrivalKind.Family)));
+
+        Assert.Equal((0, 0, 2), (report.Unmatched, report.Lost, report.Merged));
+        Assert.False(report.HasLosses);
+        Assert.Equal(3, report.Family);
+        Assert.Equal("3 of 3 IFC elements are in the Revit model — as families in their Revit categories. "
+                     + "1 assembly is there as its parts.", report.Headline());
+        var detail = report.Detail();
+        Assert.Matches(@"IfcStairFlight\s+2 / 2\s+as families; 1 inside their assembly", detail);
+        Assert.Matches(@"IfcSlab\s+1 / 1\s+1 inside their assembly", detail);
+        Assert.Contains("inside the one Revit element their assembly became", detail);
+    }
+
+    [Fact]
+    public void AnAssemblyThatCameBackUnderAFreshIdIsOneElement()
+    {
+        // A lift of four landing doors and two guide rails: Revit builds one
+        // element of it with a GlobalId of its own. One unidentified element
+        // accounts for all six parts — not for one of them.
+        var fixture = new IfcFixture();
+        var lift = fixture.Add("IFCTRANSPORTELEMENT", "Lift", geometry: false);
+        var parts = Enumerable.Range(1, 4).Select(i => fixture.Add("IFCBUILDINGELEMENTPROXY", $"Landing door {i}").Id)
+            .Concat(Enumerable.Range(1, 2).Select(i => fixture.Add("IFCMEMBER", $"Guide rail {i}").Id)).ToArray();
+        fixture.Aggregate(lift.Id, parts);
+        var wall = fixture.Add("IFCWALL", "Shaft wall");
+
+        var report = Report(fixture, Strays(Arrival(0, (wall.Guid, ArrivalKind.Native)), native: 1));
+
+        Assert.Equal((6, 6, 0), (report.Unmatched, report.WithoutGlobalId, report.Lost));
+        Assert.False(report.HasLosses);
+        Assert.Equal(7, report.Arrived);
+    }
+
+    [Fact]
+    public void AnAssemblyNothingInTheModelStandsForIsStillALoss()
+    {
+        var fixture = new IfcFixture();
+        var lift = fixture.Add("IFCTRANSPORTELEMENT", "Lift", geometry: false);
+        var door = fixture.Add("IFCBUILDINGELEMENTPROXY", "Landing door");
+        var rail = fixture.Add("IFCMEMBER", "Guide rail");
+        fixture.Aggregate(lift.Id, door.Id, rail.Id);
+
+        var report = Report(fixture, Arrival(0));
+
+        Assert.Equal(2, report.Lost);
+        Assert.True(report.HasLosses);
+        Assert.Contains("Landing door", report.Detail());
     }
 
     [Fact]

@@ -239,12 +239,13 @@ the finished model against the file.
 | Beams, members | Family instances in Structural Framing. |
 | Slabs | Real `Floor` elements, with a type of the slab's thickness and material, when the slab is a flat plate — the add-in rebuilds those from the family Revit's importer makes. Sloped or stepped slabs stay **as families**; foundation slabs arrive in Structural Foundations. |
 | Roofs | Roofs, **as families**. |
+| Stairs, lifts (assemblies of parts) | One element each, holding all its parts — a stair's flights and landing, a lift's car, doors and rails. |
 | Spaces | `Room` elements, with room-separation lines where walls don't enclose them. |
 | Storeys | Levels, at their elevations. |
 | Proxies, IFC4.3 infrastructure elements | Generic Models. |
 | GlobalId | The element's `IfcGUID` parameter. |
 | Property sets, quantities, predefined type | Instance parameters (`Pset_WallCommon.IsExternal`, …). |
-| Materials | Revit materials, assigned. |
+| Materials | Revit materials with the file's colours, on every element — including the ones that arrive as families (see below). |
 | Units, georeferencing | Converted by Revit; the survey point follows the file's map conversion. |
 
 "As families" means the element is in the right category, schedules, tags and
@@ -253,6 +254,19 @@ sketch — Revit's importer does this for shapes it cannot express as a system
 floor or roof (flat slabs are the exception: the add-in rebuilds them as real
 floors and keeps the family only if the rebuilt floor is not the same body). The summary says how many elements arrived each way; it never
 calls them all "native".
+
+**Colours.** Revit's importer paints geometry only by the styles on its
+shapes, not by the element's material — so anything it builds as a family (a
+dome, a stair, a ceiling, a sloped slab) used to come out in its category's
+default: a white marble dome in Revit's dark-green "Default Roof". Before Revit
+reads the file, the add-in gives every unstyled shape the style the file
+already declares for that element's material, in a copy it opens instead; the
+original is untouched. A shape that has its own style (a window's glass) keeps
+it. Where the importer then makes two materials of one ("White render" for the
+wall layers, "White render 6987" for the styled shapes), they are merged back
+into one — only when both are the import's own and look the same; a clash with
+a template material of the same name (Revit's "Concrete, Cast-in-Place gray")
+is left as Revit named it.
 
 **The import summary.** Every IFC pull ends with a reckoning of the file
 against the model, matched element by element on GlobalId:
@@ -286,7 +300,11 @@ they are not the same news:
 - **No geometry in the file** — the IFC declares the element and gives it no
   shape. Nothing any importer could show.
 - **Arrived as their parts** — an assembly (a roof made of slabs, a stair of
-  flights) whose parts are counted on their own lines.
+  flights) whose parts are counted on their own lines. Not counted again among
+  the elements that should arrive.
+- **Inside their assembly** — Revit builds a stair or a lift as one element,
+  which keeps one member's GlobalId (or a fresh one). The other parts are in
+  that element; one unidentified element accounts for a whole assembly.
 
 The full version — every type, every element — is written next to the download
 as `%LOCALAPPDATA%\BIMy\models\<projectId>\import-report.txt`, and to the log.

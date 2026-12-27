@@ -44,6 +44,8 @@ internal sealed class IfcFileFacts
     public IReadOnlyList<IfcStoreyFact> Storeys { get; init; } = Array.Empty<IfcStoreyFact>();
     /// <summary>Instance ids of elements that are assemblies of other elements (a roof of slabs, a stair of flights).</summary>
     public IReadOnlySet<long> AssemblyIds { get; init; } = new HashSet<long>();
+    /// <summary>Part → the element it is a part of (a flight → its stair, a lift door → its lift), as IfcRelAggregates says.</summary>
+    public IReadOnlyDictionary<long, long> PartOf { get; init; } = new Dictionary<long, long>();
     /// <summary>"millimetres", "metres", "feet"… or null when the file does not say.</summary>
     public string? LengthUnit { get; init; }
     public bool Georeferenced { get; init; }
@@ -144,6 +146,7 @@ internal static class IfcInspector
         var spaces = new List<IfcElementFact>();
         var storeys = new List<IfcStoreyFact>();
         var parents = new HashSet<long>();
+        var partOf = new Dictionary<long, long>();
         var assignedUnits = new HashSet<long>();
         var lengthUnits = new Dictionary<long, string>();
         string? schema = null;
@@ -196,7 +199,12 @@ internal static class IfcInspector
                 case "IFCRELAGGREGATES":
                 {
                     var args = SplitArgs(s.Args);
-                    if (args.Count >= 5 && Reference(args[4]) is { } parent) parents.Add(parent);
+                    if (args.Count >= 5 && Reference(args[4]) is { } parent)
+                    {
+                        parents.Add(parent);
+                        if (args.Count >= 6)
+                            foreach (var part in References(args[5])) partOf.TryAdd(part, parent);
+                    }
                     continue;
                 }
             }
@@ -242,6 +250,7 @@ internal static class IfcInspector
             Spaces = spaces,
             Storeys = storeys,
             AssemblyIds = parents,
+            PartOf = partOf,
             LengthUnit = lengthUnit,
             Georeferenced = typeCounts.ContainsKey("IFCMAPCONVERSION"),
         };
@@ -294,6 +303,9 @@ internal static class IfcInspector
 
     private static bool IsElement(string type)
         => !NotElements.Contains(type)
+           // Property definitions that carry a GlobalId (IfcWindowLiningProperties,
+           // IfcDoorPanelProperties, …) describe an element; they are not one.
+           && !type.EndsWith("PROPERTIES", StringComparison.Ordinal)
            && !type.EndsWith("TYPE", StringComparison.Ordinal)
            && !type.EndsWith("STYLE", StringComparison.Ordinal)
            && !type.EndsWith("TEMPLATE", StringComparison.Ordinal)
@@ -353,7 +365,7 @@ internal static class IfcInspector
         return parts;
     }
 
-    private static string? StringValue(string arg)
+    internal static string? StringValue(string arg)
     {
         var s = arg.Trim();
         if (s.Length < 2 || s[0] != '\'' || s[^1] != '\'') return null;
@@ -420,7 +432,7 @@ internal static class IfcInspector
     private static double? Number(string arg)
         => double.TryParse(arg.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : null;
 
-    private static long? Reference(string arg)
+    internal static long? Reference(string arg)
     {
         var s = arg.Trim();
         return s.Length > 1 && s[0] == '#' && long.TryParse(s.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var id)
@@ -428,7 +440,7 @@ internal static class IfcInspector
             : null;
     }
 
-    private static IEnumerable<long> References(string args)
+    internal static IEnumerable<long> References(string args)
     {
         for (var i = 0; i < args.Length; i++)
         {
@@ -483,6 +495,10 @@ internal static class IfcInspector
     internal readonly record struct Statement(long? Id, string Keyword, string Args, bool Truncated);
 
     internal static IEnumerable<Statement> Statements(TextReader reader)
+        => Statements(reader, ReadWhole.Contains);
+
+    /// <param name="readWhole">Which keywords keep their whole argument list; the rest are cut at <see cref="HeadLimit"/>.</param>
+    internal static IEnumerable<Statement> Statements(TextReader reader, Func<string, bool> readWhole)
     {
         var text = new StringBuilder(HeadLimit + 64);
         var buffer = new char[1 << 15];
@@ -537,7 +553,7 @@ internal static class IfcInspector
                 if (c == '(' && !decided)
                 {
                     decided = true;
-                    keepWhole = ReadWhole.Contains(KeywordOf(text));
+                    keepWhole = readWhole(KeywordOf(text));
                 }
                 if (!(char.IsWhiteSpace(c) && text.Length == 0)) Append(c == '\r' || c == '\n' || c == '\t' ? ' ' : c);
                 prev = c;

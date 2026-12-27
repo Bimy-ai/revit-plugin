@@ -60,10 +60,11 @@ internal sealed class IfcImportReport
 {
     /// <summary>One IFC entity type's journey into Revit.</summary>
     internal sealed record TypeLine(
-        string Type, int Declared, int Native, int Family, int Fixed, int Assemblies, int NoGeometry, int Unmatched)
+        string Type, int Declared, int Native, int Family, int Fixed, int Assemblies, int NoGeometry, int Unmatched,
+        int Merged = 0)
     {
-        /// <summary>Found in Revit under their own GlobalId.</summary>
-        public int Arrived => Native + Family + Fixed;
+        /// <summary>Found in Revit under their own GlobalId, or inside an assembly that was.</summary>
+        public int Arrived => Native + Family + Fixed + Merged;
     }
 
     public IReadOnlyList<TypeLine> Lines { get; }
@@ -76,6 +77,12 @@ internal sealed class IfcImportReport
     public int Assemblies { get; }
     /// <summary>Declared with no shape in the file — nothing to show, the file's doing.</summary>
     public int NoGeometry { get; }
+    /// <summary>
+    /// Parts of an assembly that Revit built as one element (a stair's flights
+    /// and landing, a lift's doors and rails), found through another member's
+    /// GlobalId — in the model, inside that element.
+    /// </summary>
+    public int Merged { get; }
     /// <summary>Have geometry in the file and were not found in Revit under their GlobalId.</summary>
     public int Unmatched { get; }
     /// <summary>
@@ -100,9 +107,28 @@ internal sealed class IfcImportReport
         var lost = new List<IfcElementFact>();
         var lines = new List<TypeLine>();
 
+        // Revit builds an assembly (a stair of flights and a landing, a lift of
+        // doors and rails) as ONE element, which keeps at most one of its
+        // members' GlobalIds. So the members are grouped under their topmost
+        // assembly, and a group with any member found in Revit is in the model
+        // whole — the rest of it is inside that element, not lost.
+        var ids = facts.Elements.Select(e => e.Id).ToHashSet();
+        long RootOf(long id)
+        {
+            var root = id;
+            for (var hops = 0; hops < 16 && facts.PartOf.TryGetValue(root, out var parent) && ids.Contains(parent); hops++)
+                root = parent;
+            return root;
+        }
+        var groupKind = new Dictionary<long, ArrivalKind>();
+        foreach (var element in facts.Elements)
+            if (arrival.ByGlobalId.TryGetValue(element.GlobalId, out var found))
+                groupKind.TryAdd(RootOf(element.Id), found.Kind);
+        int mergedNative = 0, mergedFamily = 0, mergedFixed = 0;
+
         foreach (var group in facts.Elements.GroupBy(e => e.Type).OrderByDescending(g => g.Count()).ThenBy(g => g.Key))
         {
-            int native = 0, family = 0, fixedGeometry = 0, assemblies = 0, noGeometry = 0, gone = 0;
+            int native = 0, family = 0, fixedGeometry = 0, assemblies = 0, noGeometry = 0, gone = 0, merged = 0;
             foreach (var element in group)
             {
                 if (arrival.ByGlobalId.TryGetValue(element.GlobalId, out var arrived))
@@ -115,6 +141,16 @@ internal sealed class IfcImportReport
                     }
                 }
                 else if (facts.AssemblyIds.Contains(element.Id)) assemblies++;
+                else if (RootOf(element.Id) is var root && root != element.Id && groupKind.TryGetValue(root, out var kind))
+                {
+                    merged++;
+                    switch (kind)
+                    {
+                        case ArrivalKind.Fixed: mergedFixed++; break;
+                        case ArrivalKind.Family: mergedFamily++; break;
+                        default: mergedNative++; break;
+                    }
+                }
                 else if (!element.HasGeometry) noGeometry++;
                 else
                 {
@@ -122,28 +158,43 @@ internal sealed class IfcImportReport
                     lost.Add(element);
                 }
             }
-            lines.Add(new TypeLine(group.Key, group.Count(), native, family, fixedGeometry, assemblies, noGeometry, gone));
+            lines.Add(new TypeLine(group.Key, group.Count(), native, family, fixedGeometry, assemblies, noGeometry, gone, merged));
         }
 
         Lines = lines;
         Declared = facts.Elements.Count;
         Assemblies = lines.Sum(l => l.Assemblies);
         NoGeometry = lines.Sum(l => l.NoGeometry);
+        Merged = lines.Sum(l => l.Merged);
         Unmatched = lines.Sum(l => l.Unmatched);
         UnmatchedElements = lost;
 
         // The model's elements with no file GlobalId stand in for unmatched
-        // file elements, one for one, best kind first. Any surplus on the
-        // Revit side (an element Revit split in two) is not credited.
-        WithoutGlobalId = Math.Min(Unmatched, arrival.Unidentified);
+        // file elements, best kind first: one for a single element, one for a
+        // whole assembly none of whose members kept a GlobalId (Revit gave the
+        // one element it made of them a fresh id). Assemblies are credited
+        // first — they are what a fresh id most often stands for — and any
+        // surplus on the Revit side (an element Revit split in two) is not.
+        var pool = new Queue<ArrivalKind>(
+            Enumerable.Repeat(ArrivalKind.Native, arrival.UnidentifiedNative)
+                .Concat(Enumerable.Repeat(ArrivalKind.Family, arrival.UnidentifiedFamily))
+                .Concat(Enumerable.Repeat(ArrivalKind.Fixed, arrival.UnidentifiedFixed)));
+        int creditNative = 0, creditFamily = 0, creditFixed = 0;
+        foreach (var unit in lost.GroupBy(e => RootOf(e.Id)).OrderByDescending(g => g.Count()))
+        {
+            if (pool.Count == 0) break;
+            switch (pool.Dequeue())
+            {
+                case ArrivalKind.Fixed: creditFixed += unit.Count(); break;
+                case ArrivalKind.Family: creditFamily += unit.Count(); break;
+                default: creditNative += unit.Count(); break;
+            }
+        }
+        WithoutGlobalId = creditNative + creditFamily + creditFixed;
         Lost = Unmatched - WithoutGlobalId;
-        var credit = WithoutGlobalId;
-        var asNative = Math.Min(credit, arrival.UnidentifiedNative); credit -= asNative;
-        var asFamily = Math.Min(credit, arrival.UnidentifiedFamily); credit -= asFamily;
-        var asFixed = Math.Min(credit, arrival.UnidentifiedFixed);
-        Native = lines.Sum(l => l.Native) + asNative;
-        Family = lines.Sum(l => l.Family) + asFamily;
-        Fixed = lines.Sum(l => l.Fixed) + asFixed;
+        Native = lines.Sum(l => l.Native) + mergedNative + creditNative;
+        Family = lines.Sum(l => l.Family) + mergedFamily + creditFamily;
+        Fixed = lines.Sum(l => l.Fixed) + mergedFixed + creditFixed;
 
         SpacesDeclared = facts.Spaces.Count;
         var spacesMatched = facts.Spaces.Count(s => arrival.ByGlobalId.ContainsKey(s.GlobalId));
@@ -159,11 +210,16 @@ internal sealed class IfcImportReport
     public string Headline()
     {
         if (Declared == 0) return "The IFC file declared no building elements.";
-        var text = $"{Arrived:N0} of {Declared:N0} IFC elements are in the Revit model";
+        // An assembly (a stair, a roof of planes) is a grouping in the file; in
+        // Revit it is its parts. Counting it among the elements that should
+        // arrive would make a model that arrived whole read "366 of 378".
+        var text = $"{Arrived:N0} of {Declared - Assemblies:N0} IFC elements are in the Revit model";
         if (Arrived > 0) text += " — " + How(Native, Family, Fixed, all: true);
         text += ".";
         if (WithoutGlobalId > 0)
             text += $" {WithoutGlobalId:N0} of them arrived without their IFC GlobalId.";
+        if (Assemblies > 0)
+            text += Assemblies == 1 ? " 1 assembly is there as its parts." : $" {Assemblies:N0} assemblies are there as their parts.";
         if (Lost > 0)
             text += (WithoutGlobalId > 0 ? $" At least {Lost:N0}" : $" {Lost:N0}") + " could not be converted — expand for the list.";
         return text;
@@ -216,6 +272,9 @@ internal sealed class IfcImportReport
             sb.AppendLine().AppendLine($"{NoGeometry:N0} element(s) have no geometry in the IFC file itself, so there is nothing to show for them.");
         if (Assemblies > 0)
             sb.AppendLine($"{Assemblies:N0} assembly element(s) (roofs, stairs, curtain walls made of parts) arrived as their parts.");
+        if (Merged > 0)
+            sb.AppendLine($"{Merged:N0} part(s) of assemblies (a stair's flights and landings, a lift's doors and rails) arrived "
+                + "inside the one Revit element their assembly became, which carries one member's GlobalId.");
         if (Family > 0)
             sb.AppendLine().AppendLine($"“As families”: {Family:N0} element(s) whose shape Revit could not express as a system "
                 + "floor, roof, ceiling, stair or wall. Each is a family in the right category — it schedules, tags and "
@@ -260,10 +319,11 @@ internal sealed class IfcImportReport
 
     private string Describe(TypeLine line)
     {
-        var how = line.Arrived == 0 ? "" : How(line.Native, line.Family, line.Fixed, all: false);
+        var how = line.Arrived - line.Merged == 0 ? "" : How(line.Native, line.Family, line.Fixed, all: false);
         var notes = new List<string>();
         if (how.Length > 0) notes.Add(how);
         if (line.Assemblies > 0) notes.Add($"{line.Assemblies:N0} as their parts");
+        if (line.Merged > 0) notes.Add($"{line.Merged:N0} inside their assembly");
         if (line.NoGeometry > 0) notes.Add($"{line.NoGeometry:N0} without geometry in the file");
         if (line.Unmatched > 0) notes.Add($"{line.Unmatched:N0} {UnmatchedNote}");
         return $"{TypeName(line.Type),-26} {line.Arrived,6:N0} / {line.Declared,-6:N0} {string.Join("; ", notes)}".TrimEnd();

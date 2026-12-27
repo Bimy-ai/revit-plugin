@@ -196,6 +196,24 @@ public class IfcInspectorTests
 
         Assert.Contains((long)roof.Id, facts.AssemblyIds);
         Assert.DoesNotContain((long)a.Id, facts.AssemblyIds);
+        Assert.Equal(roof.Id, facts.PartOf[a.Id]);
+        Assert.Equal(roof.Id, facts.PartOf[b.Id]);
+        Assert.False(facts.PartOf.ContainsKey(roof.Id));
+    }
+
+    [Fact]
+    public void ADoorsOrWindowsPropertyDefinitionsAreNotElements()
+    {
+        // IfcWindowLiningProperties and its kin carry a GlobalId but describe a
+        // window; listed as elements they read as "did not arrive" in every model.
+        var fixture = new IfcFixture();
+        fixture.Add("IFCWINDOW", "Window");
+        fixture.Raw("#710=IFCWINDOWLININGPROPERTIES('0000000000000000000710',$,$,$,0.05,0.1,$,$,$,$,$,$,$,$,$,$);");
+        fixture.Raw("#711=IFCWINDOWPANELPROPERTIES('0000000000000000000711',$,$,$,.SIDEHUNGLEFTHAND.,.MIDDLE.,$,$,$);");
+        fixture.Raw("#712=IFCDOORLININGPROPERTIES('0000000000000000000712',$,$,$,0.05,0.1,$,$,$,$,$,$,$,$,$,$,$);");
+        fixture.Raw("#713=IFCDOORPANELPROPERTIES('0000000000000000000713',$,$,$,0.05,.SWINGING.,1.,.LEFT.,$);");
+
+        Assert.Equal("IFCWINDOW", Assert.Single(IfcInspector.InspectText(fixture.Text()).Elements).Type);
     }
 
     [Fact]
