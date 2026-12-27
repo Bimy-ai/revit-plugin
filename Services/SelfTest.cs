@@ -218,7 +218,10 @@ internal static class SelfTest
             string mats;
             try { mats = string.Join("|", e.GetMaterialIds(false).Select(id => (doc.GetElement(id) as Material)?.Name ?? "?")); }
             catch { mats = "!"; }
-            var fam = e is FamilyInstance fi ? fi.Symbol?.Family?.Name ?? "" : "";
+            // A room's "family" column: its number and name, to check against the IfcSpace.
+            var fam = e is FamilyInstance fi ? fi.Symbol?.Family?.Name ?? ""
+                : e is SpatialElement ? $"{e.get_Parameter(BuiltInParameter.ROOM_NUMBER)?.AsString()}|{e.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString()}"
+                : "";
             var type = doc.GetElement(e.GetTypeId())?.Name ?? "";
             var b = e.get_BoundingBox(null);
             var bb = b is null ? "" : $"{b.Min.X * .3048:0.##},{b.Min.Y * .3048:0.##},{b.Min.Z * .3048:0.##},{b.Max.X * .3048:0.##},{b.Max.Y * .3048:0.##},{b.Max.Z * .3048:0.##}";

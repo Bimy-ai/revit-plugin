@@ -270,17 +270,41 @@ internal static class RevitIfcImporter
     {
         Document? ifcDoc = null;
         string? styledPath = null;
+        SpaceSplitter.Outcome? split = null;
         try
         {
+            // Rooms are added once the building is complete, not while it is
+            // being built around them (see SpaceSplitter). Never fatal — the
+            // file as it is, rooms and all, is the fallback.
+            var modelPath = ifcPath;
+            if (facts.Spaces.Count > 0)
+            {
+                try
+                {
+                    var clock0 = Stopwatch.StartNew();
+                    split = SpaceSplitter.Prepare(ifcPath);
+                    if (split.ModelPath is not null)
+                    {
+                        modelPath = split.ModelPath;
+                        Log.Info($"Set {split.Spaces:N0} space(s) aside, to be added as rooms after the model, in {clock0.Elapsed.TotalSeconds:0.0}s.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"Spaces not set aside, opening them with the model: {ex.Message}");
+                    split = null;
+                }
+            }
+
             // Geometry that only its element's material colours would come out
             // in the category's default colour (a marble dome in "Default Roof"
             // green): open a copy that styles it with that material instead.
-            // Never fatal — the original file is the fallback.
-            var openPath = ifcPath;
+            // Never fatal — the unstyled file is the fallback.
+            var openPath = modelPath;
             try
             {
                 var clock0 = Stopwatch.StartNew();
-                var styled = IfcStyler.Prepare(ifcPath);
+                var styled = IfcStyler.Prepare(modelPath);
                 if (styled.Path is not null)
                 {
                     openPath = styledPath = styled.Path;
@@ -291,7 +315,7 @@ internal static class RevitIfcImporter
             catch (Exception ex)
             {
                 Log.Warn($"Material colours not prepared, opening the IFC as it is: {ex.Message}");
-                openPath = ifcPath;
+                openPath = modelPath;
             }
 
             ifcDoc = OpenUnattended(app, openPath, out var detail);
@@ -299,14 +323,47 @@ internal static class RevitIfcImporter
             // Slabs the importer left as one-off families become real floors
             // where they are plain plates. Never fatal: a slab that cannot be
             // rebuilt stays exactly what the importer made.
-            try { FloorNativizer.Run(ifcDoc); }
+            var model = ifcDoc;
+            try { Unattended(app, "Floor rebuild", () => FloorNativizer.Run(model), ref detail); }
             catch (Exception ex) { Log.Warn($"Floor rebuild skipped: {ex.Message}"); }
+
+            // The rooms, now that their walls, floors and roofs are all there.
+            if (split?.SpacesPath is { } spacesPath)
+            {
+                Document? spaces = null;
+                try
+                {
+                    spaces = OpenOnce(app, spacesPath, autoJoin: false, new UnattendedFailureHandler());
+                    var source = spaces;
+                    var rooms = Unattended(app, "Rooms", () => RoomTransfer.Run(
+                        model, source,
+                        keepVolumes: split.Faceted == 0,
+                        unbounded: split.Unbounded ?? new HashSet<string>()), ref detail);
+                    Log.Info($"Added {rooms.Added} of {rooms.Made} room(s) to the model ({rooms.Enclosed} enclosed; "
+                             + $"{rooms.Separators} separation line(s)) in {rooms.Seconds:0}s"
+                             + (rooms.Renumbered + rooms.Renamed > 0 ? $"; set back {rooms.Renumbered} number(s), {rooms.Renamed} name(s) Revit changed on the copy" : "")
+                             + (rooms.VolumesOff ? "; room volumes off (faceted shapes)." : "."));
+                    if (rooms.VolumesOff)
+                        detail = (detail is null ? "" : detail + "\n\n")
+                                 + "Room volumes are off (Areas only): this model has faceted shapes — domes, vaults — "
+                                 + "and Revit's room volume computation can stall on them. Areas are computed as usual. "
+                                 + "To have volumes, turn them on in Architecture → Room & Area → Area and Volume Computations.";
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"Rooms not added: {ex.Message}");
+                }
+                finally
+                {
+                    try { spaces?.Close(false); } catch { /* already closing */ }
+                }
+            }
 
             // One material per IFC material, where the importer made two
             // (one for wall layers, one for styled geometry). Never fatal.
             if (styledPath is not null)
             {
-                try { MaterialTidy.Run(ifcDoc); }
+                try { Unattended(app, "Material tidy-up", () => MaterialTidy.Run(model), ref detail); }
                 catch (Exception ex) { Log.Warn($"Material tidy-up skipped: {ex.Message}"); }
             }
 
@@ -341,9 +398,10 @@ internal static class RevitIfcImporter
             // Close the importer's copy whether or not SaveAs threw, so a failed
             // save doesn't leave an orphan document open in the session.
             try { ifcDoc?.Close(false); } catch { /* already closing */ }
-            if (styledPath is not null)
+            foreach (var copy in new[] { styledPath, split?.ModelPath, split?.SpacesPath })
             {
-                try { File.Delete(styledPath); } catch { /* a leftover copy in the model folder is harmless */ }
+                if (copy is null) continue;
+                try { File.Delete(copy); } catch { /* a leftover copy in the model folder is harmless */ }
             }
         }
     }
@@ -387,6 +445,37 @@ internal static class RevitIfcImporter
                 $"Revit reported an error it could not recover from: {second.RollbackReason}", ex);
         }
     }
+
+    /// <summary>
+    /// Runs one of our own steps on the converted model with Revit's failures
+    /// answered as during the import (see <see cref="UnattendedFailureHandler"/>):
+    /// our transactions regenerate the importer's walls, and an error it raised
+    /// then ("Can't keep elements joined") is raised again — a modal dialog that,
+    /// in the middle of a pull, nobody is expecting. What was done is logged and
+    /// added to the report.
+    /// </summary>
+    private static T Unattended<T>(Autodesk.Revit.ApplicationServices.Application app, string step, Func<T> work, ref string? detail)
+    {
+        var failures = new UnattendedFailureHandler();
+        app.FailuresProcessing += failures.OnFailuresProcessing;
+        try
+        {
+            return work();
+        }
+        finally
+        {
+            app.FailuresProcessing -= failures.OnFailuresProcessing;
+            if (failures.ErrorsSeen > 0 || failures.RollbackReason is not null)
+            {
+                Log.Info($"{step}: {failures.LogSummary()}");
+                if (failures.UserSummary() is { } summary)
+                    detail = (detail is null ? "" : detail + "\n\n") + $"{step}: {summary}";
+            }
+        }
+    }
+
+    private static void Unattended(Autodesk.Revit.ApplicationServices.Application app, string step, Action work, ref string? detail)
+        => Unattended(app, step, () => { work(); return 0; }, ref detail);
 
     private static Document OpenOnce(
         Autodesk.Revit.ApplicationServices.Application app,

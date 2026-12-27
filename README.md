@@ -240,7 +240,7 @@ the finished model against the file.
 | Slabs | Real `Floor` elements, with a type of the slab's thickness and material, when the slab is a flat plate — the add-in rebuilds those from the family Revit's importer makes. Sloped or stepped slabs stay **as families**; foundation slabs arrive in Structural Foundations. |
 | Roofs | Roofs, **as families**. |
 | Stairs, lifts (assemblies of parts) | One element each, holding all its parts — a stair's flights and landing, a lift's car, doors and rails. |
-| Spaces | `Room` elements, with room-separation lines where walls don't enclose them. |
+| Spaces | `Room` elements, with their names, numbers, limits, GlobalIds and property-set values; a space the file gives no boundaries is outlined with room-separation lines. In a model with domes or vaults given as faces, added once the rest is in (see **Rooms** below). |
 | Storeys | Levels, at their elevations. |
 | Proxies, IFC4.3 infrastructure elements | Generic Models. |
 | GlobalId | The element's `IfcGUID` parameter. |
@@ -267,6 +267,22 @@ wall layers, "White render 6987" for the styled shapes), they are merged back
 into one — only when both are the import's own and look the same; a clash with
 a template material of the same name (Revit's "Concrete, Cast-in-Place gray")
 is left as Revit named it.
+
+**Rooms.** Revit's importer makes a room of every space as it reads the file,
+and recomputes the rooms as walls, roofs and vaults land around them. Under
+faceted shapes — a dome or vault given as faces — a room's *volume* never
+finishes: St Peter's Basilica (84 spaces under its domes) was still converting
+after 30 minutes. So a file with faceted shapes is opened from a copy without
+its spaces, and Revit's importer reads the spaces on their own from a second
+copy, where nothing bounds them and they take seconds. The add-in then switches
+volumes off ("Areas only", and the summary says so; areas are computed as
+usual) and copies the rooms into the finished model one by one, setting back
+what a copy changes: its GlobalId, and its number where another room already
+had it. They are the importer's own rooms, with their names, numbers, limits
+and property sets — on Hagia Sophia the same 56 rooms with the same extents as
+an ordinary import — and a space the file gives no boundaries brings its
+outline as room-separation lines. A file without faceted shapes is opened as it
+is, and its rooms are Revit's import exactly.
 
 **The import summary.** Every IFC pull ends with a reckoning of the file
 against the model, matched element by element on GlobalId:
@@ -366,7 +382,11 @@ revit-plugin/
 │   │   ├── IfcInspector.cs          # reads an IFC before Revit does (Revit-free)
 │   │   ├── IfcImportReport.cs       # file vs. Revit, element by element (Revit-free)
 │   │   ├── IfcImportAudit.cs        # which GlobalIds arrived, and as what
-│   │   └── FloorNativizer.cs        # imported slab families → real Revit floors
+│   │   ├── IfcStyler.cs             # unstyled shapes get their material's colour (Revit-free)
+│   │   ├── SpaceSplitter.cs         # the model without its spaces, the spaces alone (Revit-free)
+│   │   ├── FloorNativizer.cs        # imported slab families → real Revit floors
+│   │   ├── RoomTransfer.cs          # the importer's rooms, added to the finished model
+│   │   └── MaterialTidy.cs          # one material per IFC material
 │   ├── PullStage.cs             # download / read / convert / save failures
 │   ├── PullUx.cs                # dialogs + open/link delivery both paths share
 │   ├── PullRouting.cs           # native / IFC / nothing-to-load decisions
